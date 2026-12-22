@@ -123,6 +123,26 @@ impl Catalog {
         i64::try_from(sum).ok()
     }
 }
+pub const UNKNOWN_APP: &str = "Unknown";
+
+/// Recognize execution mechanisms only by full identifiers. A vendor name
+/// containing "exec" or "sdk" can still identify a real application.
+pub fn codex_runtime(raw: &str) -> Option<&'static str> {
+    let name = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    Some(match name.as_str() {
+        "codex_exec" | "exec" => "codex_exec",
+        "codex_app_server" | "app_server" => "codex_app_server",
+        "codex_mcp" | "codex_mcp_server" | "mcp_server" | "mcp" => "codex_mcp_server",
+        "codex_sdk"
+        | "codex_sdk_ts"
+        | "codex_sdk_py"
+        | "codex_sdk_python"
+        | "codex_sdk_typescript"
+        | "sdk" => "codex_sdk",
+        _ => return None,
+    })
+}
+
 pub fn app(s: &str) -> &str {
     match s {
         "kraiven" => "Kraiven",
@@ -130,7 +150,12 @@ pub fn app(s: &str) -> &str {
         "codex-tui" => "Codex CLI",
         "codex_vscode" => "VS Code",
         "JetBrains.IntelliJ IDEA" => "IntelliJ IDEA",
-        "codex_exec" => "Codex Exec",
+        _ if s.trim().is_empty()
+            || s.eq_ignore_ascii_case("unknown")
+            || codex_runtime(s).is_some() =>
+        {
+            UNKNOWN_APP
+        }
         "codex_work_desktop" => "Codex Work",
         _ => s,
     }

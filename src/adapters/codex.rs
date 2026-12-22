@@ -71,7 +71,9 @@ impl Provider for Codex {
     fn discover(&self) -> Result<Vec<Source>> {
         let mut files = vec![];
         if self.enabled {
-            for home in std::iter::once(&self.home).chain(&self.additional_homes) {
+            // Shared homes precede exclusive app homes when an inode is linked into both.
+            for home in self.homes() {
+                let first = files.len();
                 for (name, archived) in [("sessions", false), ("archived_sessions", true)] {
                     let p = expand(home).join(name);
                     if archived && !self.include_archived || !p.try_exists()? {
@@ -102,16 +104,20 @@ impl Provider for Codex {
                             files.push(Source {
                                 path: e.into_path(),
                                 archived,
+                                exec: None,
                             })
                         }
                     }
                 }
+                files[first..].sort_by(|a, b| a.path.cmp(&b.path));
             }
         }
-        files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(files)
     }
-    fn parse(&self, line: &[u8], s: &mut V) -> Result<Record> {
+    fn parse(&self, source: &Source, line: &[u8], s: &mut V) -> Result<Record> {
+        if let Some(ctx) = &source.exec {
+            return super::exec::parse(line, s, ctx);
+        }
         let l: Line = serde_json::from_slice(line)?;
         match l.kind {
             "world_state"
@@ -312,6 +318,7 @@ impl Provider for Codex {
             time,
             account: string(&s["account_id"]),
             app: string(&s["originator"]),
+            exec_metadata: None,
         })))
     }
 }

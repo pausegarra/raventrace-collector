@@ -17,14 +17,33 @@ pub struct Event {
     pub time: String,
     pub account: Option<String>,
     pub app: Option<String>,
+    pub exec_metadata: Option<Value>,
 }
 pub struct Source {
     pub path: std::path::PathBuf,
     pub archived: bool,
+    pub exec: Option<ExecContext>,
+}
+#[derive(Clone, Default, serde::Serialize)]
+pub struct ExecContext {
+    pub application: String,
+    pub workflow_id: Option<String>,
+    pub workflow: Option<String>,
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+    pub node: Option<String>,
+    pub repair: bool,
+    pub profile_id: Option<String>,
+    pub profile_label: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub repository: Option<String>,
+    pub node_started: Option<String>,
+    pub run_started: Option<String>,
 }
 pub trait Provider {
     fn discover(&self) -> Result<Vec<Source>>;
-    fn parse(&self, line: &[u8], state: &mut Value) -> Result<Record>;
+    fn parse(&self, source: &Source, line: &[u8], state: &mut Value) -> Result<Record>;
 }
 pub enum Record {
     Meta(Value),

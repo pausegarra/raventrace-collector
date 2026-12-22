@@ -360,8 +360,165 @@ fn projects(db: &Connection, i: &mut Index, c: &Config, all: bool) -> Result<()>
     }
     Ok(())
 }
+// Prefer the more granular rollout. Without a turn ID require a unique,
+// exact match of input and output totals within the same thread.
+fn reconcile_exec(db: &Connection) -> Result<bool> {
+    let count = db.execute(
+        "
+        WITH rollouts AS (
+          SELECT thread_id,turn_id,sum(input_tokens) inputs,sum(output_tokens) outputs
+          FROM usage_events WHERE active=1 AND source_format!='exec_jsonl'
+          AND thread_id IN (SELECT thread_id FROM usage_events WHERE source_format='exec_jsonl')
+          GROUP BY thread_id,turn_id
+        ), candidates AS (
+          SELECT e.id,r.thread_id,r.turn_id,
+            count(*) OVER (PARTITION BY e.id) num_turns,
+            count(*) OVER (PARTITION BY r.thread_id,r.turn_id) num_exec
+          FROM usage_events e JOIN rollouts r ON e.thread_id=r.thread_id
+          WHERE e.source_format='exec_jsonl' AND
+            (e.turn_id=r.turn_id OR ((e.turn_id IS NULL OR r.turn_id IS NULL)
+            AND e.input_tokens=r.inputs AND e.output_tokens=r.outputs))
+        )
+        INSERT OR IGNORE INTO exec_matches(event_id,exec_id)
+        SELECT u.id,c.id FROM candidates c JOIN usage_events u
+          ON c.thread_id=u.thread_id AND c.turn_id IS u.turn_id
+        WHERE c.num_turns=1 AND c.num_exec=1 AND u.active=1 AND u.source_format!='exec_jsonl'",
+        [],
+    )?;
+    if count > 0 {
+        db.execute("UPDATE usage_events SET active=0 WHERE active=1 AND id IN (SELECT exec_id FROM exec_matches)",[])?;
+    }
+    Ok(count > 0)
+}
+// An exclusive home is evidence only if every known physical copy of
+// the thread agrees. A shared rollout must not acquire an arbitrary owner.
+fn home_owners(db: &Connection, c: &Config) -> Result<Map> {
+    let homes = c
+        .providers
+        .codex
+        .app_homes
+        .iter()
+        .map(|h| (expand(&h.directory), &h.application))
+        .collect::<Vec<_>>();
+    if homes.is_empty() {
+        return Ok(Map::new());
+    }
+    let mut owners = HashMap::<String, Option<String>>::new();
+    let mut q=db.prepare("SELECT thread_id,path FROM source_files WHERE thread_id IS NOT NULL AND json_extract(state,'$.context_hash') IS NULL")?;
+    let mut rows = q.query([])?;
+    while let Some(row) = rows.next()? {
+        let file = PathBuf::from(text(row, 1)?);
+        let owner = homes
+            .iter()
+            .find(|(root, _)| {
+                file.starts_with(root.join("sessions"))
+                    || file.starts_with(root.join("archived_sessions"))
+            })
+            .map(|(_, app)| (*app).clone());
+        owners
+            .entry(text(row, 0)?)
+            .and_modify(|previous| {
+                if *previous != owner {
+                    *previous = None
+                }
+            })
+            .or_insert(owner);
+    }
+    Ok(owners
+        .into_iter()
+        .filter_map(|(id, owner)| Some((id, owner?)))
+        .collect())
+}
+
+fn ownership_changed(db: &Connection, owners: &Map) -> Result<bool> {
+    let mut q = db.prepare(
+        "SELECT DISTINCT e.thread_id,a.application,a.application_method
+        FROM attribution a JOIN usage_events e ON a.event_id=e.id
+        WHERE a.application_method IN ('configured_home','origin_inferred','unknown')",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(row) = rows.next()? {
+        let old = (text(row, 2)? == "configured_home")
+            .then(|| text(row, 1))
+            .transpose()?;
+        if old.as_ref() != owners.get(&text(row, 0)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// A runtime identifies how Codex was called. Only a client name or
+// independent evidence identifies the app that initiated the call.
+fn resolve_application<'a>(
+    aliases: &'a Aliases,
+    creator: &'a str,
+    turn: &'a str,
+    logged: Option<&'a str>,
+    kraiven: bool,
+    owner: Option<&'a str>,
+) -> (&'a str, &'static str, Option<&'static str>) {
+    let raw = if turn.is_empty() { creator } else { turn };
+    let runtime = codex_runtime(raw);
+    let name = aliases.application(raw);
+    let (application, method) = if !turn.is_empty() && name != UNKNOWN_APP {
+        (name, "turn")
+    } else if let Some(app) = logged {
+        (app, "application_log")
+    } else if kraiven {
+        ("Kraiven", "kraiven_turn")
+    } else if let Some(app) = owner {
+        (app, "configured_home")
+    } else if name == UNKNOWN_APP {
+        (UNKNOWN_APP, "unknown")
+    } else {
+        (name, "origin_inferred")
+    };
+    (application, method, runtime)
+}
+
+/// Upgrade only application evidence. No rollout reads, pricing changes
+/// or account resolution are needed to migrate a previously collected DB.
+pub(super) fn migrate_applications(db: &Connection, aliases: &Aliases) -> Result<()> {
+    let mut q = db.prepare(
+        "SELECT e.id,t.originator,e.explicit_app,a.application_method,x.explicit_app
+      FROM usage_events e JOIN threads t ON t.id=e.thread_id
+      JOIN attribution a ON a.event_id=e.id LEFT JOIN exec_matches m ON m.event_id=e.id
+      LEFT JOIN usage_events x ON x.id=m.exec_id WHERE e.source_format!='exec_jsonl'",
+    )?;
+    let mut rows = q.query([])?;
+    let mut update=db.prepare("UPDATE attribution SET application=?2,application_method=?3,runtime_hint=?4 WHERE event_id=?1")?;
+    let mut hint = db.prepare("UPDATE attribution SET runtime_hint=?2 WHERE event_id=?1")?;
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        let creator = text(row, 1)?;
+        let turn = text(row, 2)?;
+        let logged = row.get::<_, Option<String>>(4)?;
+        let (name, method, runtime) =
+            resolve_application(aliases, &creator, &turn, logged.as_deref(), false, None);
+        if matches!(text(row, 3)?.as_str(), "origin_inferred" | "turn") {
+            if runtime.is_some() || method == "unknown" {
+                update.execute(params![id, name, method, runtime])?;
+            }
+        } else if runtime.is_some() {
+            hint.execute(params![id, runtime])?;
+        }
+    }
+    Ok(())
+}
+
 pub fn derive(db: &Connection, c: &Config, cat: &Catalog, all: bool) -> Result<usize> {
     let mut i = Index::load(c)?;
+    let owners = home_owners(db, c)?;
+    let all = all
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dirty WHERE singleton=2)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    // A copy in a shared home can change the evidence for an existing
+    // thread even if every response in that file was already imported.
+    let all = all || (!c.providers.codex.app_homes.is_empty() && ownership_changed(db, &owners)?);
     let after: i64 = if all {
         0
     } else {
@@ -388,25 +545,28 @@ pub fn derive(db: &Connection, c: &Config, cat: &Catalog, all: bool) -> Result<u
           WHERE t.id=e.thread_id AND t.forked_from_id IS NOT NULL AND x.thread_id<>e.thread_id
           AND (x.thread_id=t.forked_from_id OR x.thread_id=t.root))
       );",[after])?;
+    let after = if reconcile_exec(db)? { 0 } else { after };
     let mut q=db.prepare("SELECT e.id,e.thread_id,e.turn_id,e.root_turn_id,e.explicit_account,e.explicit_app,e.plan_type,
             t.creator_account_id,t.creator_user_id,t.originator,e.model,e.service_tier,e.occurred_at,
-            input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,t.root
+            e.input_tokens,e.cached_input_tokens,e.output_tokens,e.reasoning_output_tokens,e.total_tokens,t.root,
+            coalesce(e.exec_metadata,x.exec_metadata),x.explicit_app,e.source_format
             FROM usage_events e JOIN threads t ON t.id=e.thread_id
+            LEFT JOIN exec_matches m ON m.event_id=e.id LEFT JOIN usage_events x ON x.id=m.exec_id
             WHERE e.id>?")?;
     let mut rows = q.query([after])?;
     let mut save=db.prepare("INSERT INTO attribution
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(event_id) DO UPDATE SET application=excluded.application,
             application_method=excluded.application_method,account=excluded.account,
             account_id=excluded.account_id,user_id=excluded.user_id,profile_id=excluded.profile_id,
             account_method=excluded.account_method,confidence=excluded.confidence,
             conflict=excluded.conflict,cost_pico=excluded.cost_pico,currency=excluded.currency,
-            pricing_version=excluded.pricing_version
+            pricing_version=excluded.pricing_version,runtime_hint=excluded.runtime_hint
             WHERE (application,application_method,account,account_id,user_id,profile_id,account_method,
-            confidence,conflict,cost_pico,currency,pricing_version) IS NOT (excluded.application,
+            confidence,conflict,cost_pico,currency,pricing_version,runtime_hint) IS NOT (excluded.application,
             excluded.application_method,excluded.account,excluded.account_id,excluded.user_id,
             excluded.profile_id,excluded.account_method,excluded.confidence,excluded.conflict,
-            excluded.cost_pico,excluded.currency,excluded.pricing_version)")?;
+            excluded.cost_pico,excluded.currency,excluded.pricing_version,excluded.runtime_hint)")?;
     while let Some(r) = rows.next()? {
         let id = text(r, 1)?;
         let turn = text(r, 2)?;
@@ -418,12 +578,20 @@ pub fn derive(db: &Connection, c: &Config, cat: &Catalog, all: bool) -> Result<u
         let user = text(r, 8)?;
         let original = text(r, 9)?;
         let kp = i.turns.get(&turn).or_else(|| i.turns.get(&root));
-        let (application, method) = if !origin.is_empty() {
-            (app(&origin), "turn")
-        } else if kp.is_some() {
-            ("Kraiven", "kraiven_turn")
+        let exec = r.get::<_, Option<V>>(19)?.unwrap_or(V::Null);
+        let matched_app = text(r, 20)?;
+        let is_exec = text(r, 21)? == "exec_jsonl";
+        let (application, method, runtime) = if is_exec {
+            (origin.as_str(), "application_log", None)
         } else {
-            (app(&original), "origin_inferred")
+            resolve_application(
+                &c.attribution,
+                &original,
+                &origin,
+                opt(&matched_app),
+                kp.is_some(),
+                owners.get(&id).map(String::as_str),
+            )
         };
         let h = i.history.get(&id).unwrap_or(&V::Null);
         let ancestor = i.history.get(&text(r, 18)?).unwrap_or(&V::Null);
@@ -440,6 +608,17 @@ pub fn derive(db: &Connection, c: &Config, cat: &Catalog, all: bool) -> Result<u
         }
         if mixed.is_object() {
             candidates.push((Account::read(mixed), "mixed_by_turn", "high"))
+        }
+        if let Some(profile) = string(&exec["profile_id"]) {
+            candidates.push((
+                Account {
+                    profile: Some(profile),
+                    alias: string(&exec["profile_label"]),
+                    ..Default::default()
+                },
+                "factory_profile",
+                "medium",
+            ))
         }
         if !creator.is_empty() {
             candidates.push((i.resolve(&creator, &user), "creator", "medium"))
@@ -514,7 +693,9 @@ pub fn derive(db: &Connection, c: &Config, cat: &Catalog, all: bool) -> Result<u
                 opt(&text(r, 11)?).unwrap_or("standard"),
                 &text(r, 12)?[..10],
                 &c.pricing.currency,
-                t.input_tokens.max(1),
+                // An Exec turn may span many requests. Its sum cannot prove
+                // that any individual request crossed a context threshold.
+                if is_exec { 1 } else { t.input_tokens.max(1) },
             )
         } else {
             None
@@ -532,7 +713,8 @@ pub fn derive(db: &Connection, c: &Config, cat: &Catalog, all: bool) -> Result<u
             evidence,
             cost,
             cost.map(|_| &c.pricing.currency),
-            cost.map(|_| &cat.version)
+            cost.map(|_| &cat.version),
+            runtime
         ])?;
     }
     Ok(i.history.len())

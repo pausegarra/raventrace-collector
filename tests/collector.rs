@@ -15,6 +15,10 @@ impl Fixture {
         let d = Self(tempfile::tempdir().unwrap());
         fs::create_dir(d.path("sessions")).unwrap();
         let s = include_str!("../config.toml")
+            .replace(
+                "~/Library/Application Support/dev.aifactory.desktop",
+                d.path("factory").to_str().unwrap(),
+            )
             .replace("~/.codex", d.0.path().to_str().unwrap())
             .replace(
                 "~/Library/Application Support/dev.kraiven.desktop",
@@ -565,4 +569,680 @@ fn interval_updates_preserve_config_comments() {
         fs::read_to_string(p).unwrap(),
         old.replace("300 # my schedule", "600 # my schedule")
     );
+}
+
+fn exec_log(id: &str) -> String {
+    format!(
+        "{}\n{}\n{}\n",
+        json!({"type":"thread.started","thread_id":id}),
+        json!({"type":"turn.started"}),
+        json!({"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,
+            "cache_write_input_tokens":1,"output_tokens":5,"reasoning_output_tokens":3}})
+    )
+}
+
+fn factory_dir(d: &Fixture) -> PathBuf {
+    let dir = d.path("factory/sessions/run1");
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn factory_db(d: &Fixture) -> Connection {
+    let db = Connection::open(d.path("factory/factory.sqlite3")).unwrap();
+    db.execute_batch(r#"
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE runs(id TEXT,json TEXT,flow TEXT);
+        CREATE TABLE nodes(run_id TEXT,node_id TEXT,json TEXT);
+        CREATE TABLE agent_accounts(id TEXT,json TEXT);
+        INSERT INTO runs VALUES('run1','{"url":"https://PRIVATE@github.com/org/repo/issues/1?PRIVATE","repository":"org/repo","started_at":"2026-12-19T00:00:00Z"}',
+        '{"id":"flow1","name":"Review","nodes":[{"id":"lint","name":"Lint","prompt":"PRIVATE","model":"gpt-5.4","effort":"high","codex_account_id":"profile1"}]}');
+        INSERT INTO nodes VALUES('run1','lint','{"agent":"codex","session_id":"last","started_at":"2026-12-20T01:00:00+01:00"}');
+        INSERT INTO agent_accounts VALUES('profile1','{"label":"Team","other":"PRIVATE"}');
+    "#).unwrap();
+    db
+}
+
+#[test]
+fn factory_attempts_repairs_privacy_and_workflow() {
+    let d = Fixture::new();
+    let dir = factory_dir(&d);
+    let db = factory_db(&d);
+    let noise = "PRIVATE\n{\"type\":\"item.completed\",\"item\":{\"text\":\"PRIVATE\"}}\n";
+    fs::write(
+        dir.join("lint.log"),
+        format!("{noise}{}{}{}", exec_log("first"), noise, exec_log("last")),
+    )
+    .unwrap();
+    fs::write(dir.join("lint.repair-1.log"), exec_log("repair")).unwrap();
+    fs::write(
+        dir.join("other.log"),
+        "{\"type\":\"result\",\"usage\":{\"output_tokens\":90}}\n",
+    )
+    .unwrap();
+    for suffix in ["prompt.txt", "schema.json", "result.json", "jsonl"] {
+        fs::write(dir.join(format!("lint.{suffix}")), exec_log("unrelated")).unwrap();
+    }
+    assert_eq!(d.run("sources")["ai_factory_logs"], 3);
+    assert_eq!(d.run("collect --dry-run")["imported"], 3);
+    assert_eq!(d.total(), 0);
+    assert_eq!(d.run("collect")["imported"], 3);
+    let v = d.run("export --format json");
+    assert_eq!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["repair"] == 1)
+            .count(),
+        1
+    );
+    for e in v.as_array().unwrap() {
+        assert_eq!(e["application"], "AI Factory");
+        assert_eq!(e["application_method"], "application_log");
+        assert_eq!(e["application_confidence"], "high");
+        assert_eq!(e["provider"], "codex");
+        assert_eq!(e["runtime"], "codex_exec");
+        assert_eq!(e["source_format"], "exec_jsonl");
+        assert_eq!(e["account"], "Team");
+        assert_eq!(e["account_method"], "factory_profile");
+        assert_eq!(e["confidence"], "medium");
+        assert_eq!(e["repository"], "github.com/org/repo");
+        assert_eq!(e["project"], "github.com/org/repo");
+        assert_eq!(e["model_source"], "node_config");
+        assert_eq!(e["timestamp_source"], "node_start");
+        assert_eq!(e["occurred_at"], "2026-12-20T00:00:00.000000000Z");
+        assert_eq!(e["total_tokens"], 15);
+        assert_eq!(e["uncached_input_tokens"], 6);
+        assert_eq!(e["non_reasoning_output_tokens"], 2);
+    }
+    let out = Command::new(BIN)
+        .arg("--config")
+        .arg(d.path("config.toml"))
+        .args([
+            "stats",
+            "--app",
+            "AI Factory",
+            "--all-time",
+            "--group-by",
+            "workflow,node,run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stats: V = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stats[0]["workflow"], "Review");
+    assert_eq!(stats[0]["node"], "Lint");
+    assert_eq!(stats[0]["run_id"], "run1");
+    assert_eq!(stats[0]["total_tokens"], 45);
+    assert_eq!(d.run("collect")["bytes"], 0);
+    assert_eq!(d.run("rebuild")["duplicates"], 3);
+    assert_eq!(d.total(), 45);
+    let local = fs::read(d.path("collector.sqlite")).unwrap();
+    assert!(!String::from_utf8_lossy(&local).contains("PRIVATE"));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM nodes", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn exec_incremental_retries_copies_and_failures() {
+    let d = Fixture::new();
+    let logs = d.path("logs");
+    fs::create_dir(&logs).unwrap();
+    let path = logs.join("exec.jsonl");
+    let start = exec_log("job");
+    fs::write(&path, &start[..start.len() - 2]).unwrap();
+    assert_eq!(d.run("collect")["files"], 0);
+    d.change("[attribution.projects]",&format!("[attribution.projects]\n[[providers.codex.exec_logs]]\napplication='Custom'\ndirectory='{}'",logs.display()));
+    assert_eq!(d.run("collect")["incomplete"], 1);
+    assert_eq!(d.total(), 0);
+    let end = r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}
+{"type":"turn.started"}
+{"type":"turn.failed"}
+{"type":"turn.started","turn_id":"turn3"}
+{"type":"turn.completed","usage":null}
+{"type":"turn.completed","model":"gpt-5.4","timestamp":"2026-12-20T00:00:00Z","usage":{"input_tokens":11,"output_tokens":6}}
+{"type":"thread.started","thread_id":"empty"}
+{"type":"turn.started"}
+"#;
+    let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    write!(f, "}}\n{end}").unwrap();
+    assert_eq!(d.run("collect")["imported"], 2);
+    fs::copy(&path, logs.join("copy.log")).unwrap();
+    assert_eq!(d.run("collect")["duplicates"], 2);
+    assert_eq!(d.run("stats --app Custom")[0]["total_tokens"], 32);
+    let e = d.run("export --format json");
+    assert_eq!(e[0]["timestamp_source"], "file_mtime");
+    assert_eq!(e[1]["timestamp_source"], "event");
+    assert_eq!(e[1]["turn_id"], "turn3");
+    assert_eq!(e[1]["model_source"], "event");
+    assert_eq!(e[1]["account"], V::Null);
+    assert_eq!(d.run("collect")["bytes"], 0);
+}
+
+#[test]
+fn factory_late_metadata_alias_and_disabled() {
+    let d = Fixture::new();
+    let dir = factory_dir(&d);
+    fs::write(dir.join("lint.log"), exec_log("first")).unwrap();
+    d.change(
+        "[integrations.ai_factory]\nenabled = true",
+        "[integrations.ai_factory]\nenabled = false",
+    );
+    assert_eq!(d.run("collect")["files"], 0);
+    d.change(
+        "[integrations.ai_factory]\nenabled = false",
+        "[integrations.ai_factory]\nenabled = true",
+    );
+    assert_eq!(
+        d.run(&format!("backfill --source {}", d.0.path().display()))["files"],
+        0
+    );
+    assert_eq!(d.run("collect")["imported"], 1);
+    let before = d.run("export --format json");
+    assert_eq!(before[0]["model"], V::Null);
+    let db = factory_db(&d);
+    assert_eq!(d.run("collect")["duplicates"], 1);
+    let after = d.run("export --format json");
+    assert_eq!(after[0]["event_id"], before[0]["event_id"]);
+    assert_eq!(after[0]["account"], "Team");
+    assert_eq!(after[0]["project"], "github.com/org/repo");
+    assert_eq!(after[0]["model"], "gpt-5.4");
+    assert_eq!(after[0]["timestamp_source"], "node_start");
+    db.execute(
+        "UPDATE agent_accounts SET json='{\"label\":\"PRIVATE@example.org\"}'",
+        [],
+    )
+    .unwrap();
+    d.run("collect");
+    assert!(
+        !d.run("export --format json")
+            .to_string()
+            .contains("PRIVATE")
+    );
+    d.change(
+        "[attribution.account_aliases]",
+        "[attribution.account_aliases]\nprofile1='Renamed'",
+    );
+    d.run("reattribute");
+    assert_eq!(d.run("stats --account Renamed")[0]["total_tokens"], 15);
+}
+
+#[test]
+fn exec_reconciles_matching_rollout_in_either_order() {
+    for exec_first in [true, false] {
+        let d = Fixture::new();
+        let path = factory_dir(&d).join("lint.log");
+        let roll = meta() + &context("t") + &modern("resp", "t");
+        if exec_first {
+            fs::write(&path, exec_log("a")).unwrap();
+            d.run("collect");
+            d.append(&roll);
+        } else {
+            d.append(&roll);
+            d.run("collect");
+            fs::write(&path, exec_log("a")).unwrap();
+        }
+        d.run("collect");
+        let events = d.run("export --format json");
+        assert_eq!(events.as_array().unwrap().len(), 1);
+        assert_eq!(events[0]["response_id"], "resp");
+        assert_eq!(events[0]["application"], "AI Factory");
+        assert_eq!(events[0]["runtime"], "codex_exec");
+        assert_eq!(events[0]["run_id"], "run1");
+        d.append(&(context("next") + &modern("other", "next")));
+        d.run("collect");
+        assert_eq!(d.total(), 30);
+        assert_eq!(d.run("status")["reconciled"], 1);
+    }
+}
+
+#[test]
+fn migrate_v1_with_old_configuration() {
+    let d = Fixture::new();
+    let db = d.db();
+    db.execute_batch(include_str!("../migrations/001.sql"))
+        .unwrap();
+    db.execute("insert into devices(id) values('old-device')", [])
+        .unwrap();
+    let old=include_str!("../config.toml").replace("[integrations.ai_factory]\nenabled = true\ndata_dir = \"~/Library/Application Support/dev.aifactory.desktop\"","");
+    let c: raventrace_collector::config::Config = toml::from_str(&old).unwrap();
+    assert!(c.integrations.ai_factory.enabled && c.providers.codex.exec_logs.is_empty());
+    assert_eq!(d.run("init")["sqlite"], "ok");
+    assert_eq!(d.run("status")["device_id"], "old-device");
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn exec_matches_explicit_turn_without_absorbing_other_turns() {
+    let d = Fixture::new();
+    let dir = factory_dir(&d);
+    let logged = exec_log("a").replace(
+        r#""type":"turn.started""#,
+        r#""type":"turn.started","turn_id":"t""#,
+    );
+    fs::write(dir.join("lint.log"), logged).unwrap();
+    d.run("collect");
+    d.db()
+        .execute("UPDATE sync_outbox SET pending=0", [])
+        .unwrap();
+    d.append(
+        &(meta()
+            + &context("t")
+            + &modern("resp-1", "t")
+            + &modern("resp-2", "t")
+            + &context("other")
+            + &modern("resp-3", "other")),
+    );
+    d.run("collect");
+    assert_eq!(d.total(), 45);
+    assert_eq!(d.run("stats --app codex-tui")[0]["total_tokens"], 15);
+    assert_eq!(d.run("stats --group-by runtime")[0]["total_tokens"], 30);
+    assert_eq!(d.run("status")["pending_sync"], 4);
+    d.run("rebuild");
+    assert_eq!(d.total(), 45);
+}
+
+#[test]
+fn exec_does_not_apply_request_premium_to_aggregate_and_checks_usage() {
+    let d = Fixture::new();
+    let dir = factory_dir(&d);
+    let _db = factory_db(&d);
+    let log = exec_log("large").replace(r#""input_tokens":10"#, r#""input_tokens":300000"#);
+    let path = dir.join("lint.log");
+    fs::write(&path, log).unwrap();
+    d.run("collect");
+    let e = d.run("export --format json");
+    assert_eq!(e[0]["cost_pico"], 750_066_000_000_i64);
+    let bad = exec_log("overflow").replace(
+        r#""input_tokens":10"#,
+        r#""input_tokens":9223372036854775807"#,
+    );
+    fs::write(&path, bad).unwrap();
+    assert_eq!(d.go("collect").status.code(), Some(2));
+    assert_eq!(d.total(), 300005);
+}
+
+impl Fixture {
+    fn apps(&self, args: &[&str]) -> V {
+        let out = Command::new(BIN)
+            .arg("--config")
+            .arg(self.path("config.toml"))
+            .args(["apps", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+#[test]
+fn apps_exec_directory_lifecycle_and_conflicts() {
+    let d = Fixture::new();
+    let logs = d.path("My Logs");
+    fs::create_dir(&logs).unwrap();
+    let log = logs.join("job.log");
+    fs::write(&log, exec_log("job")).unwrap();
+    let dir = logs.to_str().unwrap();
+    let probe = d.apps(&["detect", "--directory", dir]);
+    assert_eq!(probe["format"], "codex-exec");
+    assert_eq!(probe["action"], "register_exec_directory");
+    assert!(probe["application"].is_null());
+    let args = [
+        "add",
+        "--type",
+        "codex-exec",
+        "--name",
+        "My Runner",
+        "--directory",
+        dir,
+    ];
+    let cfg = d.path("config.toml");
+    d.change("log_level = \"info\"", "log_level = \"info\" # preserve me");
+    assert_eq!(d.apps(&args)["action"], "added");
+    let bytes = fs::read(&cfg).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("# preserve me"));
+    assert_eq!(d.apps(&args)["action"], "unchanged");
+    assert_eq!(fs::read(&cfg).unwrap(), bytes);
+    assert_eq!(
+        d.apps(&["get", "my runner"])["sources"][0]["directory"],
+        logs.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        d.apps(&["detect", "--directory", dir])["action"],
+        "configured"
+    );
+    let child = logs.join("child");
+    fs::create_dir(&child).unwrap();
+    let out = Command::new(BIN)
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "apps",
+            "add",
+            "--type",
+            "codex-exec",
+            "--name",
+            "Other",
+            "--directory",
+        ])
+        .arg(child)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(fs::read(&cfg).unwrap(), bytes);
+    assert_eq!(d.run("collect")["imported"], 1);
+    assert_eq!(d.apps(&["list"])[0]["total_tokens"], 15);
+    assert_eq!(d.apps(&["remove", "MY RUNNER"])["mappings_changed"], 1);
+    fs::write(&log, exec_log("job2")).unwrap();
+    assert_eq!(d.run("collect")["processed"], 0);
+    assert_eq!(d.apps(&["get", "My Runner"])["mappings"], 0);
+    assert_eq!(d.total(), 15);
+    assert!(log.exists());
+}
+
+#[test]
+fn apps_alias_reclassifies_prior_usage_without_rereading() {
+    let d = Fixture::new();
+    d.append(&(meta().replace("codex-tui", "vendor.app") + &modern("resp", "t")));
+    d.run("collect");
+    let raw = d.apps(&["detect"]);
+    assert_eq!(raw["directories"][0]["originators"][0]["mapping"], "raw");
+    assert_eq!(
+        d.apps(&[
+            "add",
+            "--type",
+            "originator",
+            "--originator",
+            "vendor.app",
+            "--name",
+            "My Editor"
+        ])["action"],
+        "added"
+    );
+    assert_eq!(d.run("collect")["bytes"], 0);
+    let get = d.apps(&["get", "my editor"]);
+    assert_eq!(get["originators"], json!(["vendor.app"]));
+    assert_eq!(get["events"], 1);
+    assert_eq!(d.run("export --format json")[0]["originator"], "vendor.app");
+    assert!(
+        !d.go("apps add --name Other --type originator --originator vendor.app")
+            .status
+            .success()
+    );
+    d.apps(&["remove", "My Editor"]);
+    d.run("collect");
+    assert_eq!(
+        d.run("stats --group-by app")[0]["application"],
+        "vendor.app"
+    );
+    assert_eq!(d.total(), 15);
+}
+
+#[test]
+fn apps_detect_and_get_are_read_only() {
+    let d = Fixture::new();
+    d.append(&(meta() + &modern("r", "t")));
+    let dir = factory_dir(&d);
+    fs::write(dir.join("lint.log"), exec_log("b")).unwrap();
+    fs::write(dir.join("secrets.prompt.txt"), "PRIVATE").unwrap();
+    let config = fs::read(d.path("config.toml")).unwrap();
+    let detection = d.apps(&["detect"]);
+    assert_eq!(
+        detection["directories"][0]["originators"][0]["application"],
+        "Codex CLI"
+    );
+    assert_eq!(detection["directories"][1]["exec_matches"], 1);
+    assert!(!detection.to_string().contains("PRIVATE"));
+    assert_eq!(
+        d.apps(&["get", "AI Factory"])["sources"][0]["type"],
+        "ai-factory"
+    );
+    assert_eq!(d.apps(&["list"])[0]["events"], 0);
+    for f in ["collector.sqlite", "pricing.toml", "collector.lock"] {
+        assert!(!d.path(f).exists())
+    }
+    assert_eq!(config, fs::read(d.path("config.toml")).unwrap());
+    assert!(!d.go("apps get unavailable").status.success());
+    assert!(!d.go("apps remove Kraiven").status.success());
+    d.run("collect");
+    let file = fs::File::open(d.path("collector.lock")).unwrap();
+    file.lock().unwrap();
+    assert_eq!(d.apps(&["get", "Codex CLI"])["events"], 1);
+    assert!(
+        !d.go("apps add --type originator --originator codex-tui --name Terminal")
+            .status
+            .success()
+    );
+    assert_eq!(config, fs::read(d.path("config.toml")).unwrap());
+}
+
+#[test]
+fn apps_exclusive_home_preserves_turn_evidence_and_scoped_backfill() {
+    let d = Fixture::new();
+    let home = d.path("private");
+    let sessions = home.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let data = meta()
+        + &context("t")
+        + &modern("r", "t")
+        + &line(
+            "turn_context",
+            json!({"originator":"orca_desktop","turn_id":"t2"}),
+        )
+        + &modern("r2", "t2");
+    fs::write(sessions.join("rollout-test.jsonl"), data).unwrap();
+    d.apps(&[
+        "add",
+        "--name",
+        "Custom",
+        "--type",
+        "codex-home",
+        "--directory",
+        home.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        d.run(&format!("backfill --source {}", d.0.path().display()))["files"],
+        0
+    );
+    assert_eq!(d.run("sources")["sources"], 2);
+    assert_eq!(d.run("collect")["imported"], 2);
+    assert_eq!(d.run("stats --app Custom")[0]["total_tokens"], 15);
+    assert_eq!(d.run("stats --app Orca")[0]["total_tokens"], 15);
+    assert_eq!(
+        d.run("export --format json")[0]["application_method"],
+        "configured_home"
+    );
+    assert!(
+        !d.go(&format!(
+            "apps add --name Bad --type codex-home --directory {}",
+            d.0.path().display()
+        ))
+        .status
+        .success()
+    );
+    d.apps(&["remove", "Custom"]);
+    d.run("collect");
+    assert_eq!(d.total(), 30);
+    assert_eq!(d.run("stats --app codex-tui")[0]["total_tokens"], 15);
+}
+
+#[test]
+fn apps_probe_limits_work_and_checks_real_usage() {
+    let d = Fixture::new();
+    let dir = d.path("logs");
+    fs::create_dir(&dir).unwrap();
+    for x in 0..70 {
+        fs::write(
+            dir.join(format!("{x}.log")),
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":100}}\n",
+        )
+        .unwrap();
+    }
+    let probe = d.apps(&["detect", "--directory", dir.to_str().unwrap()]);
+    assert_eq!(probe["format"], "unknown");
+    assert_eq!(probe["sampled_files"], 64);
+    assert_eq!(probe["limited"], true);
+    assert!(
+        !d.go("apps add --type originator --name App")
+            .status
+            .success()
+    );
+    assert!(
+        !d.go("apps add --type codex-exec --name App --originator codex-tui")
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn apps_shared_copy_revokes_exclusive_attribution() {
+    let d = Fixture::new();
+    let home = d.path("private");
+    let sessions = home.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let original = sessions.join("rollout-a.jsonl");
+    fs::write(&original, meta() + &modern("resp", "t")).unwrap();
+    d.apps(&[
+        "add",
+        "--type",
+        "codex-home",
+        "--directory",
+        home.to_str().unwrap(),
+        "--name",
+        "Custom",
+    ]);
+    d.run("collect");
+    assert_eq!(d.run("stats --app Custom")[0]["events"], 1);
+    fs::copy(&original, d.file()).unwrap();
+    assert_eq!(d.run("collect")["imported"], 0);
+    assert_eq!(d.run("stats --app codex-tui")[0]["total_tokens"], 15);
+    assert_eq!(d.total(), 15);
+}
+
+#[test]
+fn runtime_only_origins_share_unknown_and_keep_raw_identifiers() {
+    let d = Fixture::new();
+    d.append(&meta().replace("codex-tui", "codex_exec"));
+    d.append(&modern("r0", "t0"));
+    for (n, raw) in [
+        "codex-app-server",
+        "Codex SDK",
+        "codex_mcp_server",
+        "my_exec_client",
+        "codex-tui",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let t = format!("other-{n}");
+        d.append(&line("turn_context", json!({"originator":raw,"turn_id":t})));
+        d.append(&modern(&format!("resp-{n}"), &t));
+    }
+    d.run("collect");
+    let list = d.apps(&["list"]);
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    let unknown = d.apps(&["get", "Unknown"]);
+    assert_eq!(unknown["events"], 4);
+    assert_eq!(unknown["total_tokens"], 60);
+    assert_eq!(
+        unknown["runtimes"],
+        json!([
+            "codex_app_server",
+            "codex_exec",
+            "codex_mcp_server",
+            "codex_sdk"
+        ])
+    );
+    assert_eq!(d.apps(&["get", "codex_exec"])["name"], "Unknown");
+    assert_eq!(
+        d.run("stats --app unknown --group-by runtime")
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let export = d.run("export --format json");
+    assert_eq!(export[0]["originator"], "codex_exec");
+    assert_eq!(export[1]["turn_originator"], "codex-app-server");
+    assert_eq!(export[1]["application_confidence"], "unknown");
+    assert_eq!(export[4]["application"], "my_exec_client");
+    assert_eq!(export[5]["application"], "Codex CLI");
+    let probe = d.apps(&["detect"]);
+    assert_eq!(
+        probe["directories"][0]["originators"][0]["application"],
+        "Unknown"
+    );
+    d.apps(&[
+        "add",
+        "--type",
+        "originator",
+        "--originator",
+        "codex_exec",
+        "--name",
+        "My Runner",
+    ]);
+    assert_eq!(d.run("collect")["bytes"], 0);
+    assert_eq!(d.apps(&["get", "My Runner"])["total_tokens"], 15);
+    assert_eq!(d.apps(&["get", "Unknown"])["total_tokens"], 45);
+    assert_eq!(d.total(), 90);
+}
+
+#[test]
+fn generic_turn_does_not_hide_matched_application_log() {
+    let d = Fixture::new();
+    fs::write(factory_dir(&d).join("lint.log"), exec_log("a")).unwrap();
+    d.append(
+        &(meta().replace("codex-tui", "codex_exec")
+            + &line(
+                "turn_context",
+                json!({"originator":"codex_exec","turn_id":"t"}),
+            )
+            + &modern("resp", "t")),
+    );
+    d.run("collect");
+    let apps = d.apps(&["list"]);
+    assert_eq!(apps.as_array().unwrap().len(), 1);
+    assert_eq!(apps[0]["name"], "AI Factory");
+    assert_eq!(apps[0]["total_tokens"], 15);
+    assert_eq!(d.run("export --format json")[0]["runtime"], "codex_exec");
+}
+
+#[test]
+fn upgrade_v2_relabels_runtime_only_usage_and_queues_corrections_once() {
+    let d = Fixture::new();
+    let db = d.db();
+    db.execute_batch(include_str!("../migrations/001.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../migrations/002.sql"))
+        .unwrap();
+    db.execute_batch("INSERT INTO devices(id) VALUES('local');
+        INSERT INTO threads(id,originator) VALUES('a','codex_exec'),('b','codex-tui'),('c',NULL);
+        INSERT INTO usage_events(id,event_key,thread_id,source_format,total_tokens) VALUES
+        (1,'one','a','response',50),(2,'two','b','response',75),(3,'three','c','counter',25);
+        INSERT INTO attribution(event_id,application,application_method) VALUES
+        (1,'Codex Exec','origin_inferred'),(2,'Codex CLI','origin_inferred'),(3,NULL,'origin_inferred');
+        UPDATE sync_outbox SET pending=0;").unwrap();
+    assert_eq!(d.apps(&["get", "Unknown"])["total_tokens"], 75);
+    assert_eq!(d.run("stats --app Unknown")[0]["total_tokens"], 75);
+    assert_eq!(d.apps(&["get", "Unknown"])["events"], 2);
+    assert_eq!(d.total(), 150);
+    let revisions: Vec<i64> = db
+        .prepare("SELECT revision FROM sync_outbox ORDER BY event_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(revisions, [2, 1, 2]);
 }

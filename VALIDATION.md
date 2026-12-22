@@ -31,3 +31,15 @@ stat -f '%z' "$dir/collector.sqlite"
 ```
 
 Check for new bytes before comparing totals. Background usage can change live inputs during a benchmark.
+
+## 0.2.0 on macOS arm64
+
+Formatting, Clippy with warnings denied, five unit tests, 26 CLI integration tests and a release build passed. The new tests cover Exec retries, partial writes, copied logs, repair files, overflow, privacy, missing and late metadata, profile aliases, a v1 upgrade, aggregate pricing and overlap with rollouts in either order.
+
+An isolated local import of AI Factory logs matched an independent pass by thread across input, cached input, output and reasoning. The unchanged pass read zero log bytes. A forced rebuild recognized every observation and added none. For reproduction, set the Codex home and attribution file to empty test locations, disable Kraiven and keep the AI Factory directory enabled. Compare the number of completed turns with usage, including retries, to the event count. Track the number of distinct thread IDs separately.
+
+The arm64 disk image passed checksum and mounted signature verification. Updating a paused installation preserved the schedule state, configuration, device UUID and previous token totals by event key. SQLite integrity and foreign key checks passed. Sync stayed off. Detailed local metrics remain outside version control.
+
+## 0.3.0 on macOS arm64
+
+Formatting, Clippy, five unit tests, 32 integration tests and a release build passed. Application management tests cover read-only inspection, bounded probes, aliases, exclusive homes, shared copies, paths with spaces, conflicting registrations, config comments, locking and retention after removal. The disk image checksum and mounted signature verified. The installed CLI listed local apps and inspected both built-in integrations. The paused job, interval, configuration, sync setting, device ID, last collection and usage totals remained unchanged.
