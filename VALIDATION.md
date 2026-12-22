@@ -1,8 +1,14 @@
 # Local validation — 2026-12-22
 
-Tested on macOS arm64 with Rust 1.100.1. The release executable is an 8 MiB Mach-O arm64 binary. Formatting, Clippy across all targets and features with warnings denied, 3 unit tests, 15 CLI integration tests and an optimized build passed. Integration tests generate synthetic rollouts and use a local HTTP server. Network failure, HTTP 429, partial acknowledgement, retry and corrected revisions were exercised. An external server, live bearer authentication and other operating systems were not tested.
+Tested on macOS arm64 with Rust 1.100.1. The release executable is an 8 MiB Mach-O arm64 binary. Formatting, Clippy across all targets and features with warnings denied, 5 unit tests, 19 CLI integration tests and an optimized build passed. Integration tests generate synthetic rollouts and use a local HTTP server. Network failure, HTTP 429, partial acknowledgement, retry and corrected revisions were exercised. An external server, live bearer authentication and other operating systems were not tested.
 
 For the launchd smoke test, a temporary user home with spaces and empty input roots was used in the logged-in GUI domain. Bootstrap succeeded at 360 seconds and again at 300 seconds. launchctl reported one completed run with exit code 0 and a 300-second interval. Uninstall preserved the temporary database. Purge subsequently removed it. No test job was left registered.
+
+For version 0.1.1 the launchd lifecycle was tested in a separate temporary home with a distinct job label. Repeated stops persisted the disabled state in launchd. Manual collection and an installer update left the job paused. Repeated starts, a restart at 600 seconds and a restart from pause succeeded. launchctl confirmed the new interval and exit code 0. Status while holding the collection lock and interval updates with TOML comments are covered by CLI tests.
+
+## Disk image
+
+The arm64 DMG passed `hdiutil verify` and the mounted app and helper passed `codesign --verify --deep --strict`. The embedded helper installed into an isolated home with spaces using a minimal PATH. A fresh zsh found the command, collected against empty roots and reinstalled at a new interval. The job exited successfully. Uninstall removed the link and managed PATH line while preserving configuration and other shell edits. The graphical buttons and Gatekeeper behavior on another Mac have not been tested.
 
 ## Comparing results
 

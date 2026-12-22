@@ -2,23 +2,52 @@
 
 A local, one-shot Rust CLI for Codex usage on macOS. It imports active and archived rollouts into SQLite and runs offline. Remote sync defaults to off. This repository contains the collector only.
 
-## Build and install
+## Install on macOS
 
-Use a current stable Rust toolchain (edition 2024, Rust 1.89 or later) and Xcode Command Line Tools on macOS. SQLite is bundled. No Rust runtime or administrator privileges are required after compilation.
+1. Open the RavenTrace Collector disk image for your Mac.
+2. Double-click **RavenTrace Installer** and select **Install**. The first collection starts automatically. Leave a moment for a large import to finish.
+3. Eject the disk image and open a **new Terminal window**.
+
+```sh
+raventrace-collector status
+raventrace-collector collect
+raventrace-collector stats --group-by app
+```
+
+The installer includes the executable and SQLite. No administrator access, Rust toolchain or extra package manager is required. Reopen the installer to update or uninstall. An update preserves the existing configuration, history, interval and paused state.
+
+The CLI lives at `~/Library/Application Support/RavenTrace/bin/raventrace-collector` with a link in `~/.local/bin`. When the installer's PATH lacks that directory it adds a guarded entry to the user's shell profile. It supports the default macOS zsh setup, Bash login profiles and Fish. Finder can have a different PATH from Terminal. The command keeps a record of the profiles it touched and removes its own entry on uninstall. Custom shell startup paths may require adding `~/.local/bin` manually.
+
+## Build from source
+
+Use a current stable Rust toolchain (edition 2024, Rust 1.89 or later) and Xcode Command Line Tools on macOS.
 
 ```sh
 cargo build --release --locked
-bin=./target/release/raventrace-collector
-"$bin" init
-"$bin" collect
-"$bin" status
-"$bin" install --interval 300
-export PATH="$HOME/Library/Application Support/RavenTrace/bin:$PATH"
+./target/release/raventrace-collector install --interval 300
 ```
 
-The first collection reads the entire configured history. You can also install directly and let the first scheduled run do this. The installer copies the executable to `~/Library/Application Support/RavenTrace/bin/raventrace-collector`. The PATH change above lasts for the shell session. Use the full path or add the export to your shell profile for other sessions.
+Run `./scripts/build-dmg.sh` to build a native-architecture disk image under `target/dist/`. It verifies the app signature and disk image checksum. The default signature is ad hoc for local testing. For external distribution, provide a Developer ID Application identity via `CODESIGN_IDENTITY`, notarize the resulting disk image and staple the ticket before publishing. Gatekeeper can block downloaded builds without notarization.
 
-The user LaunchAgent at `~/Library/LaunchAgents/dev.raventrace.collector.plist` uses absolute arguments, RunAtLoad and StartInterval. It runs once at login and approximately every five minutes. Each run processes pending bytes, attempts enabled sync and exits. Missed intervals need no special replay. Reinstall after an upgrade or to change the interval. An explicit interval updates the TOML file and can remove comments. Check `launchctl print gui/$(id -u)/dev.raventrace.collector` and `~/Library/Logs/RavenTrace/collector.log`. Use a GUI login session with read access to the configured homes. No daemon runs between invocations.
+## Background collection and removal
+
+The user LaunchAgent at `~/Library/LaunchAgents/dev.raventrace.collector.plist` uses absolute arguments, RunAtLoad and StartInterval. It runs once at login and approximately every five minutes. Each run processes pending bytes, attempts enabled sync and exits. Missed intervals need no special replay. Use the installer for binary upgrades. Change the schedule from the CLI. Check `launchctl print gui/$(id -u)/dev.raventrace.collector` and `~/Library/Logs/RavenTrace/collector.log`. Use a GUI login session with read access to the configured homes. No daemon runs between invocations.
+
+```sh
+raventrace-collector status
+raventrace-collector stop
+raventrace-collector collect
+raventrace-collector start
+raventrace-collector restart --interval 600
+```
+
+| Background | JSON status | Meaning |
+| --- | --- | --- |
+| Running | `running` | launchd has loaded the schedule. The process normally exits between runs |
+| Stopped | `stopped` | Installed but unloaded. Manual collection and reports still work |
+| Not installed | `not_installed` | The managed executable or LaunchAgent is absent |
+
+`stop` disables the job across logins and unloads it, including any active scheduled run. It does not stop a manual invocation. The next collection resumes from committed checkpoints. `start` enables the job and triggers an immediate run if it was stopped. Repeating either command is safe. `restart` reloads the installed configuration and starts collection, even when previously paused. Its optional interval is a positive number of seconds and is saved in the installed TOML file. These controls target the single user LaunchAgent. An explicit `--config` must match that job.
 
 ```sh
 raventrace-collector uninstall
@@ -60,10 +89,12 @@ All examples below follow `raventrace-collector`. Global flags include `--config
 
 | Command | Purpose |
 | --- | --- |
-| `init`, `sources`, `doctor` | Initialize and inspect discovery, integrations, launchd and SQLite quick check |
-| `install [--interval 300]`, `uninstall [--purge]` | Manage the user job and stable binary |
-| `collect [--dry-run]` | Local import. Dry run rolls back usage, checkpoints and run history. Initialization and device metadata can still be written |
-| `run` | Collect, commit, then send if enabled |
+| `start`, `stop`, `restart [--interval 300]` | Control the background schedule |
+| `sources`, `doctor` | Inspect discovery and integrations. Doctor also checks launchd and SQLite |
+| `uninstall [--purge]` | Remove the user job and stable binary |
+| `collect` | Import locally, including while paused |
+| `collect --dry-run` | Preview usage changes. Initialization and device metadata can still be written |
+| `collect --sync` | Collect, commit, then send if enabled |
 | `backfill [--from 2026-01-01] [--source ~/.codex-next --source ~/.codex-bak]` | Import configured or specified homes once. The date is inclusive UTC. Earlier records still supply counter context. A later unfiltered run can add earlier events |
 | `status [--json]`, `accounts`, `projects` | Inspect coverage, queue and grouped totals |
 | `stats [--today \| --days 7 \| --all-time]` | Local calendar days including today. Default is all history |
@@ -71,6 +102,8 @@ All examples below follow `raventrace-collector`. Global flags include `--config
 | `export --format json`, `jsonl`, `csv` | Stream effective events in an explicit field projection |
 | `sync [--status \| --retry]` | Show status or drain due events. Retry overrides the wait |
 | `reattribute`, `recalculate-costs`, `rebuild` | Refresh derived data or also reread all configured sources. Historical observations remain available even after a rewind |
+
+The installer and older scripts can still invoke `install`, `init` and `run`. These compatibility commands are hidden from the main help. Initialization is automatic and `run` is equivalent to `collect --sync`.
 
 Grouping dimensions are `app`, `account`, `project`, `repository`, `model`, `device`, `day`, `agent`, `role`, `session`, `depth` and `subagent`. For example, group by `session,subagent` for exclusive primary and child totals and by `session` for the combined total. The agent count covers threads with usage.
 
