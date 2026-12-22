@@ -1,0 +1,33 @@
+[collector]
+interval_seconds = 300
+log_level = "info"
+
+[device]
+name = "Local"
+include_hostname = false
+
+[providers.codex]
+enabled = true
+home = "~/.codex"
+include_archived = true
+additional_homes = []
+attribution_file = "~/.codex/usage-attribution.jsonl"
+
+[integrations.kraiven]
+enabled = true
+data_dir = "~/Library/Application Support/dev.kraiven.desktop"
+
+[attribution.plan_aliases]
+[attribution.account_aliases]
+[attribution.projects]
+
+[pricing]
+enabled = true
+currency = "USD"
+
+[sync]
+enabled = false
+endpoint = ""
+batch_size = 500
+timeout_seconds = 30
+authentication = "keychain"
