@@ -5,20 +5,28 @@ use raventrace_collector::{
     adapters::{attribution, http, report, scheduler::Launch, sqlite::*},
     application::{Report, collect_chunk},
     config::*,
-    ports::{Provider, Scheduler},
+    ports::{Provider, ScheduleState, Scheduler},
 };
 use serde_json::{Value as V, json};
 use std::{fs, path::PathBuf};
 
 #[derive(Parser)]
-#[command(version, about = "Local AI coding usage collector")]
+#[command(
+    version,
+    about = "Collect and inspect local AI coding usage",
+    disable_help_subcommand = true
+)]
 struct Cli {
+    /// Use a separate data directory and TOML file
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Print machine-readable results
     #[arg(long, global = true)]
     json: bool,
-    #[arg(long, global = true)]
+    /// Enable debug logging
+    #[arg(long, global = true, conflicts_with = "quiet")]
     verbose: bool,
+    /// Suppress progress and summaries
     #[arg(long, global = true)]
     quiet: bool,
     #[command(subcommand)]
@@ -26,66 +34,153 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Cmd {
-    Init,
-    Install {
-        #[arg(long)]
+    /// Show background schedule, usage totals and sync queue
+    Status,
+    /// Enable automatic collection now and at future logins
+    Start,
+    /// Pause automatic collection across logins, keeping manual commands available
+    Stop,
+    /// Reload the installed schedule and start collecting immediately
+    Restart {
+        /// Save a new collection interval in seconds
+        #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
         interval: Option<u32>,
     },
-    Uninstall {
-        #[arg(long)]
-        purge: bool,
-    },
+    /// Import pending usage locally
     Collect {
-        #[arg(long)]
+        /// Preview the import without committing usage
+        #[arg(long, conflicts_with = "sync")]
         dry_run: bool,
-    },
-    Run,
-    Backfill {
+        /// Also send queued events if sync is enabled
         #[arg(long)]
-        from: Option<NaiveDate>,
-        #[arg(long)]
-        source: Vec<String>,
+        sync: bool,
     },
-    Status,
-    Doctor,
-    Sources,
-    Accounts,
-    Projects,
+    /// Summarize usage by date, application, account or project
     Stats {
         #[arg(long, group = "period")]
         today: bool,
+        /// Include the last N calendar days, including today
         #[arg(long, group = "period")]
         days: Option<u64>,
         #[arg(long, group = "period")]
         all_time: bool,
-        #[arg(long, value_delimiter = ',')]
+        /// Comma-separated dimensions
+        #[arg(long, value_delimiter = ',',value_parser=["app","account","project","repository","model","device","day","agent","session","role","depth","subagent"])]
         group_by: Vec<String>,
         #[arg(long)]
         account: Option<String>,
         #[arg(long)]
         app: Option<String>,
     },
-    Sync {
+    /// Summarize usage by account
+    Accounts,
+    /// Summarize usage by project
+    Projects,
+    /// Export effective events to standard output
+    Export {
+        #[arg(long,value_parser=["json","jsonl","csv"])]
+        format: String,
+    },
+    /// Import historical usage from configured or additional Codex homes
+    Backfill {
+        /// Inclusive UTC date (YYYY-MM-DD)
         #[arg(long)]
+        from: Option<NaiveDate>,
+        /// Codex home to scan once, repeatable
+        #[arg(long)]
+        source: Vec<String>,
+    },
+    /// Send queued events to the configured endpoint
+    Sync {
+        /// Inspect the queue without contacting the server
+        #[arg(long, conflicts_with = "retry")]
         status: bool,
+        /// Ignore the current retry delay
         #[arg(long)]
         retry: bool,
     },
-    Export {
-        #[arg(long)]
-        format: String,
-    },
+    /// List configured sources and available rollout counts
+    Sources,
+    /// Check source discovery, integrations, SQLite and launchd
+    Doctor,
+    /// Refresh attribution from current metadata and aliases
     Reattribute,
+    /// Refresh estimates using the local pricing catalog
     RecalculateCosts,
+    /// Rescan all configured history, preserving device identity
     Rebuild,
+    /// Remove the command and LaunchAgent, preserving history by default
+    Uninstall {
+        /// Also delete the default local database, settings, catalog and log
+        #[arg(long)]
+        purge: bool,
+    },
+    // Compatibility entry points for the installer, existing plists and scripts.
+    #[command(hide = true)]
+    Init,
+    #[command(hide = true)]
+    Install {
+        #[arg(long,value_parser=clap::value_parser!(u32).range(1..))]
+        interval: Option<u32>,
+    },
+    #[command(hide = true)]
+    Run,
+}
+fn schedule_info() -> Result<V> {
+    let state = Launch.state()?;
+    Ok(
+        json!({"status":state,"installed":state!=ScheduleState::NotInstalled,"scheduler":if cfg!(target_os="macos"){"launchd"}else{"manual"}}),
+    )
+}
+
+fn status(db: &rusqlite::Connection, c: &Config, sync_only: bool) -> Result<V> {
+    let mut v = report::status(db)?;
+    v["sync_enabled"] = json!(c.sync.enabled);
+    if sync_only {
+        v.as_object_mut()
+            .unwrap()
+            .retain(|key, _| matches!(key.as_str(), "sync_enabled" | "last_sync" | "pending_sync"));
+    } else {
+        v.as_object_mut()
+            .unwrap()
+            .extend(schedule_info()?.as_object().unwrap().clone());
+        v["interval_seconds"] = json!(c.collector.interval_seconds);
+        v["sources"] = json!(1 + c.providers.codex.additional_homes.len());
+    }
+    Ok(v)
 }
 fn execute(cli: &Cli) -> Result<V> {
+    use Cmd::*;
+    // Control the installed job independently of the lock held by a running collection.
+    if matches!(cli.command, Start | Stop | Restart { .. }) {
+        if let Some(path) = &cli.config {
+            Launch.check_config(path)?;
+        }
+        match cli.command {
+            Start => Launch.start()?,
+            Stop => Launch.stop()?,
+            Restart { interval } => Launch.restart(interval)?,
+            _ => unreachable!(),
+        }
+        return schedule_info();
+    }
     let path = std::path::absolute(
         cli.config
             .clone()
             .unwrap_or(default_dir()?.join("config.toml")),
     )?;
     let dir = path.parent().context("missing directory")?;
+    let db_path = dir.join("collector.sqlite");
+    if matches!(cli.command, Status | Sync { status: true, .. })
+        && db_path.is_file()
+        && path.is_file()
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        return status(&db, &parse(&path)?, matches!(cli.command, Sync { .. }));
+    }
     fs::create_dir_all(dir)?;
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -139,49 +234,53 @@ fn execute(cli: &Cli) -> Result<V> {
     let mut db = open(dir, &c.device)?;
     tracing::debug!("opened local storage");
     let mut p = c.providers.codex.clone();
-    use Cmd::*;
     match &cli.command {
-        Uninstall { .. } => unreachable!(),
+        Uninstall { .. } | Start | Stop | Restart { .. } => unreachable!(),
         Install { interval } => {
             let seconds = interval.unwrap_or(c.collector.interval_seconds);
             ensure!(seconds > 0, "invalid interval");
             if interval.is_some() {
-                let mut v: toml::Value = parse(&path)?;
-                v["collector"]["interval_seconds"] = toml::Value::Integer(seconds.into());
-                let tmp = dir.join("config.toml.new");
-                fs::write(&tmp, toml::to_string_pretty(&v)?)?;
-                fs::rename(tmp, &path)?
+                set_interval(&path, seconds)?;
             }
             drop(db);
             drop(lock);
             Launch.install(&path, seconds)?;
-            Ok(json!({"installed":true,"interval":seconds}))
+            let mut info = schedule_info()?;
+            info["interval"] = json!(seconds);
+            Ok(info)
         }
         Init | Sources | Doctor => {
             let files = p.discover()?;
-            let sources=std::iter::once(&p.home).chain(&p.additional_homes).enumerate().map(|(index,home)|{
-                let base=expand(home);
-                json!({"index":index,"available":base.join("sessions").is_dir()||base.join("archived_sessions").is_dir(),"files":files.iter().filter(|s|s.path.starts_with(&base)).count()})
-            }).collect::<Vec<_>>();
-            let check: String = db.query_row("pragma quick_check", [], |r| r.get(0))?;
-            ensure!(check == "ok", "database integrity failure");
-            Ok(
-                json!({"homes":sources,"files":files.len(),"archived":files.iter().filter(|x|x.archived).count(),"sources":1+p.additional_homes.len(),"attribution_available":expand(&p.attribution_file).is_file(),"kraiven_available":expand(&c.integrations.kraiven.data_dir).join("workspace.json").is_file(),"sqlite":check,"installed":Launch.installed()}),
-            )
-        }
-        Status | Sync { status: true, .. } => {
-            let mut v = report::status(&db)?;
-            v["installed"] = json!(Launch.installed());
-            v["scheduler"] = json!(if cfg!(target_os = "macos") {
-                "launchd"
-            } else {
-                "manual"
+            let sources = std::iter::once(&p.home)
+                .chain(&p.additional_homes)
+                .enumerate()
+                .map(|(index, home)| {
+                    let base = expand(home);
+                    json!({
+                        "index": index,
+                        "available": base.join("sessions").is_dir() || base.join("archived_sessions").is_dir(),
+                        "files": files.iter().filter(|s| s.path.starts_with(&base)).count()
+                    })
+                }).collect::<Vec<_>>();
+            let mut info = json!({
+                "homes":sources,
+                "files":files.len(),
+                "archived":files.iter().filter(|x|x.archived).count(),
+                "sources":1+p.additional_homes.len(),
+                "attribution_available":expand(&p.attribution_file).is_file(),
+                "kraiven_available":expand(&c.integrations.kraiven.data_dir).join("workspace.json").is_file()
             });
-            v["interval_seconds"] = json!(c.collector.interval_seconds);
-            v["sync_enabled"] = json!(c.sync.enabled);
-            v["sources"] = json!(1 + p.additional_homes.len());
-            Ok(v)
+            if !matches!(cli.command, Sources) {
+                let check: String = db.query_row("pragma quick_check", [], |r| r.get(0))?;
+                ensure!(check == "ok", "database integrity failure");
+                info["sqlite"] = json!(check);
+                info.as_object_mut()
+                    .unwrap()
+                    .extend(schedule_info()?.as_object().unwrap().clone());
+            }
+            Ok(info)
         }
+        Status | Sync { status: true, .. } => status(&db, &c, matches!(cli.command, Sync { .. })),
         Stats {
             today,
             days,
@@ -235,7 +334,7 @@ fn execute(cli: &Cli) -> Result<V> {
             }
             let rebuild = matches!(cli.command, Rebuild);
             let derived = matches!(cli.command, Reattribute | RecalculateCosts);
-            let dry = matches!(cli.command, Collect { dry_run: true });
+            let dry = matches!(cli.command, Collect { dry_run: true, .. });
             let mut result = Report::default();
             let mut tx = db.transaction()?;
             if !derived {
@@ -271,7 +370,7 @@ fn execute(cli: &Cli) -> Result<V> {
                     derived || rebuild
                 )?);
             }
-            if matches!(cli.command, Collect { dry_run: true }) {
+            if matches!(cli.command, Collect { dry_run: true, .. }) {
                 tx.rollback()?;
                 v["dry_run"] = json!(true);
                 return Ok(v);
@@ -285,7 +384,7 @@ fn execute(cli: &Cli) -> Result<V> {
             }
             tx.commit()?;
             tracing::info!(report=%v,"local transaction committed");
-            if matches!(cli.command, Run) && c.sync.enabled {
+            if matches!(cli.command, Run | Collect { sync: true, .. }) && c.sync.enabled {
                 v["sent"] = json!(http::send(&mut db, &c.sync, false)?)
             }
             Ok(v)
@@ -304,7 +403,18 @@ fn main() {
                 if cli.json {
                     println!("{v}")
                 } else if let Some(map) = v.as_object() {
+                    if let Some(state) = v["status"].as_str() {
+                        let name = match state {
+                            "running" => "Running",
+                            "stopped" => "Stopped",
+                            _ => "Not installed",
+                        };
+                        println!("{:24} {name}", "Background");
+                    }
                     for (k, x) in map {
+                        if k == "status" || k == "installed" {
+                            continue;
+                        }
                         println!("{k:24} {x}")
                     }
                 } else {

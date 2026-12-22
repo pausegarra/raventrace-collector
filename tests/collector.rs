@@ -475,3 +475,94 @@ fn revision_late_modern_retires_sent_counter() {
         2
     )
 }
+
+#[test]
+fn public_help_and_legacy_entry_points() {
+    let output = Command::new(BIN).arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let shown = |cmd: &str| {
+        help.lines()
+            .any(|l| l.split_whitespace().next() == Some(cmd))
+    };
+    for cmd in ["start", "stop", "restart", "status", "collect", "uninstall"] {
+        assert!(shown(cmd))
+    }
+    for cmd in ["init", "install", "run"] {
+        assert!(!shown(cmd));
+        assert!(
+            Command::new(BIN)
+                .args([cmd, "--help"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let d = Fixture::new();
+    for args in [
+        "restart --interval 0",
+        "sync --status --retry",
+        "collect --sync --dry-run",
+    ] {
+        assert_eq!(d.go(args).status.code(), Some(2));
+    }
+    assert_eq!(d.run("collect --sync")["processed"], 0);
+}
+
+#[test]
+fn status_works_during_collection() {
+    let d = Fixture::new();
+    d.run("init");
+    let file = fs::File::open(d.path("collector.lock")).unwrap();
+    file.lock().unwrap();
+    let result = d.run("status");
+    assert_eq!(result["installed"], result["status"] != "not_installed");
+    assert!(["not_installed", "stopped", "running"].contains(&result["status"].as_str().unwrap()));
+    assert_eq!(d.run("sync --status")["pending_sync"], 0);
+}
+
+#[test]
+fn controls_do_not_create_an_installation() {
+    let d = Fixture::new();
+    for action in ["start", "stop", "restart"] {
+        let result = Command::new(BIN)
+            .env("HOME", d.0.path())
+            .arg("--config")
+            .arg(d.path("config.toml"))
+            .arg(action)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("not installed"));
+    }
+    assert!(!d.path("collector.sqlite").exists());
+    let out = Command::new(BIN)
+        .env("HOME", d.0.path())
+        .arg("--config")
+        .arg(d.path("config.toml"))
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<V>(&out.stdout).unwrap()["status"],
+        "not_installed"
+    );
+}
+
+#[test]
+fn interval_updates_preserve_config_comments() {
+    let d = Fixture::new();
+    let p = d.path("config.toml");
+    d.change(
+        "interval_seconds = 300",
+        "interval_seconds = 300 # my schedule",
+    );
+    let old = fs::read_to_string(&p).unwrap();
+    assert!(raventrace_collector::config::set_interval(&p, 0).is_err());
+    raventrace_collector::config::set_interval(&p, 600).unwrap();
+    assert_eq!(
+        fs::read_to_string(p).unwrap(),
+        old.replace("300 # my schedule", "600 # my schedule")
+    );
+}

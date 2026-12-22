@@ -104,3 +104,30 @@ pub fn init(path: &Path) -> Result<Config> {
     );
     Ok(c)
 }
+
+/// Replace just the interval, keeping user comments, aliases and credentials out of diagnostics.
+pub fn set_interval(path: &Path, seconds: u32) -> Result<()> {
+    use std::io::Write;
+    ensure!(seconds > 0, "interval must be positive");
+    let path = path.canonicalize()?;
+    let old = fs::read_to_string(&path)?;
+    let mut doc = old
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| anyhow::anyhow!("invalid config TOML"))?;
+    let value = doc["collector"]["interval_seconds"]
+        .as_value_mut()
+        .context("missing interval")?;
+    let decor = value.decor().clone();
+    *value = toml_edit::Value::from(i64::from(seconds));
+    *value.decor_mut() = decor;
+    let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
+    let mut f = fs::File::create_new(&tmp)?;
+    f.write_all(doc.to_string().as_bytes())?;
+    f.sync_all()?;
+    ensure!(
+        fs::read_to_string(&path)? == old,
+        "configuration changed, retry"
+    );
+    fs::rename(tmp, path)?;
+    Ok(())
+}

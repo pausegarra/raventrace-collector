@@ -51,8 +51,19 @@ pub trait Repository {
 pub trait Client {
     fn post(&self, batch: &Value) -> Result<Vec<String>>;
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleState {
+    NotInstalled,
+    Stopped,
+    Running,
+}
+
 pub trait Scheduler {
     fn install(&self, config: &Path, seconds: u32) -> Result<()>;
     fn uninstall(&self) -> Result<()>;
-    fn installed(&self) -> bool;
+    fn state(&self) -> Result<ScheduleState>;
+    fn start(&self) -> Result<()>;
+    fn stop(&self) -> Result<()>;
+    fn restart(&self, interval: Option<u32>) -> Result<()>;
 }
