@@ -1,0 +1,289 @@
+version = "2026-12-22"
+
+[[rules]]
+provider = "codex"
+model = "gpt-5.4"
+source = "https://developers.openai.com/api/docs/models/gpt-5.4"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-03-05"
+context_threshold = 0
+input_price_per_million = "2.5"
+cached_input_price_per_million = "0.25"
+output_price_per_million = "15.0"
+
+[[rules]]
+provider = "codex"
+model = "gpt-5.4"
+source = "https://developers.openai.com/api/docs/models/gpt-5.4"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-03-05"
+context_threshold = 272000
+input_price_per_million = "5.0"
+cached_input_price_per_million = "0.5"
+output_price_per_million = "22.5"
+
+[[rules]]
+provider = "codex"
+model = "gpt-5.5"
+source = "https://developers.openai.com/api/docs/models/gpt-5.5"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-04-24"
+context_threshold = 0
+input_price_per_million = "5.0"
+cached_input_price_per_million = "0.5"
+output_price_per_million = "30.0"
+
+[[rules]]
+provider = "codex"
+model = "gpt-5.5"
+source = "https://developers.openai.com/api/docs/models/gpt-5.5"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-04-24"
+context_threshold = 272000
+input_price_per_million = "10.0"
+cached_input_price_per_million = "1.0"
+output_price_per_million = "45.0"
+
+[[rules]]
+provider = "codex"
+model = "gpt-5.3-codex"
+source = "https://developers.openai.com/api/docs/models/gpt-5.3-codex"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-02-24"
+context_threshold = 0
+input_price_per_million = "1.75"
+cached_input_price_per_million = "0.175"
+output_price_per_million = "14"
+
+[[rules]]
+provider = "codex"
+model = "gpt-5.4-mini"
+source = "https://developers.openai.com/api/docs/models/gpt-5.4-mini"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-03-17"
+context_threshold = 0
+input_price_per_million = "0.75"
+cached_input_price_per_million = "0.075"
+output_price_per_million = "4.5"
+
+[[rules]]
+provider = "codex"
+model = "gpt-5.6-luna"
+source = "https://developers.openai.com/api/docs/models/gpt-5.6-luna"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-07-30"
+context_threshold = 0
+input_price_per_million = "0.2"
+cached_input_price_per_million = "0.02"
+output_price_per_million = "1.2"
+
+[[rules]]
+provider = "codex"
+model = "gpt-5.6-luna"
+source = "https://developers.openai.com/api/docs/models/gpt-5.6-luna"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-07-30"
+context_threshold = 272000
+input_price_per_million = "0.4"
+cached_input_price_per_million = "0.04"
+output_price_per_million = "1.8"
+
+[[rules]]
+provider = "codex"
+model = "gpt-5.6-terra"
+source = "https://developers.openai.com/api/docs/models/gpt-5.6-terra"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-07-30"
+context_threshold = 0
+input_price_per_million = "2"
+cached_input_price_per_million = "0.2"
+output_price_per_million = "12"
+
+[[rules]]
+provider = "codex"
+model = "gpt-5.6-terra"
+source = "https://developers.openai.com/api/docs/models/gpt-5.6-terra"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-07-30"
+context_threshold = 272000
+input_price_per_million = "4"
+cached_input_price_per_million = "0.4"
+output_price_per_million = "18"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6-astra"
+source = "https://developers.openai.com/api/docs/models/gpt-6-astra"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-09-03"
+context_threshold = 0
+input_price_per_million = "10"
+cached_input_price_per_million = "1"
+output_price_per_million = "50"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6-astra"
+source = "https://developers.openai.com/api/docs/models/gpt-6-astra"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-09-03"
+context_threshold = 272000
+input_price_per_million = "20"
+cached_input_price_per_million = "2"
+output_price_per_million = "75"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6-luna"
+source = "https://developers.openai.com/api/docs/models/gpt-6-luna"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-09-22"
+context_threshold = 0
+input_price_per_million = "0.10"
+cached_input_price_per_million = "0.01"
+output_price_per_million = "0.50"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6-luna"
+source = "https://developers.openai.com/api/docs/models/gpt-6-luna"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-09-22"
+context_threshold = 272000
+input_price_per_million = "0.20"
+cached_input_price_per_million = "0.02"
+output_price_per_million = "0.75"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6-sol"
+source = "https://developers.openai.com/api/docs/models/gpt-6-sol"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-09-22"
+context_threshold = 0
+input_price_per_million = "2"
+cached_input_price_per_million = "0.2"
+output_price_per_million = "10"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6-sol"
+source = "https://developers.openai.com/api/docs/models/gpt-6-sol"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-09-22"
+context_threshold = 272000
+input_price_per_million = "4"
+cached_input_price_per_million = "0.4"
+output_price_per_million = "15"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6.1-sol"
+source = "https://developers.openai.com/api/docs/models/gpt-6.1-sol"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-09-29"
+context_threshold = 0
+input_price_per_million = "2"
+cached_input_price_per_million = "0.1"
+output_price_per_million = "10"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6.1-sol"
+source = "https://developers.openai.com/api/docs/models/gpt-6.1-sol"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-09-29"
+context_threshold = 272000
+input_price_per_million = "4"
+cached_input_price_per_million = "0.2"
+output_price_per_million = "15"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6.2-astra"
+source = "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-11-17"
+context_threshold = 0
+input_price_per_million = "8"
+cached_input_price_per_million = "0.4"
+output_price_per_million = "40"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6.2-astra"
+source = "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-11-17"
+context_threshold = 272000
+input_price_per_million = "16"
+cached_input_price_per_million = "0.8"
+output_price_per_million = "60"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6.2-sol"
+source = "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-11-17"
+context_threshold = 0
+input_price_per_million = "2"
+cached_input_price_per_million = "0.1"
+output_price_per_million = "10"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6.2-sol"
+source = "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-11-17"
+context_threshold = 272000
+input_price_per_million = "4"
+cached_input_price_per_million = "0.2"
+output_price_per_million = "15"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6.3-astra"
+source = "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-12-11"
+context_threshold = 0
+input_price_per_million = "8"
+cached_input_price_per_million = "0.4"
+output_price_per_million = "40"
+
+[[rules]]
+provider = "codex"
+model = "gpt-6.3-astra"
+source = "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
+currency = "USD"
+service_tier = "standard"
+effective_from = "2026-12-11"
+context_threshold = 272000
+input_price_per_million = "16"
+cached_input_price_per_million = "0.8"
+output_price_per_million = "60"
