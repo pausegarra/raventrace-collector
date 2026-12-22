@@ -1,8 +1,9 @@
+mod apps;
 use anyhow::{Context, Result, ensure};
 use chrono::{Days, Local, NaiveDate};
 use clap::{Parser, Subcommand};
 use raventrace_collector::{
-    adapters::{attribution, http, report, scheduler::Launch, sqlite::*},
+    adapters::{ai_factory, attribution, exec, http, report, scheduler::Launch, sqlite::*},
     application::{Report, collect_chunk},
     config::*,
     ports::{Provider, ScheduleState, Scheduler},
@@ -65,7 +66,7 @@ enum Cmd {
         #[arg(long, group = "period")]
         all_time: bool,
         /// Comma-separated dimensions
-        #[arg(long, value_delimiter = ',',value_parser=["app","account","project","repository","model","device","day","agent","session","role","depth","subagent"])]
+        #[arg(long, value_delimiter = ',',value_parser=["app","account","project","repository","model","device","day","agent","session","role","depth","subagent","workflow","node","run","runtime","source","provider","repair"])]
         group_by: Vec<String>,
         #[arg(long)]
         account: Option<String>,
@@ -99,7 +100,12 @@ enum Cmd {
         #[arg(long)]
         retry: bool,
     },
-    /// List configured sources and available rollout counts
+    /// Inspect application evidence and manage local source mappings
+    Apps {
+        #[command(subcommand)]
+        command: apps::Command,
+    },
+    /// List configured sources and available log counts
     Sources,
     /// Check source discovery, integrations, SQLite and launchd
     Doctor,
@@ -133,6 +139,28 @@ fn schedule_info() -> Result<V> {
     )
 }
 
+fn source_count(c: &Config) -> usize {
+    let codex = &c.providers.codex;
+    let factory = &c.integrations.ai_factory;
+    if !codex.enabled {
+        return 0;
+    }
+    codex.homes().count()
+        + codex.exec_logs.len()
+        + usize::from(factory.enabled && expand(&factory.data_dir).join("sessions").is_dir())
+}
+fn discover(
+    p: &Codex,
+    c: &Config,
+    homes_only: bool,
+) -> Result<Vec<raventrace_collector::ports::Source>> {
+    let mut files = p.discover()?;
+    if p.enabled && !homes_only {
+        ai_factory::discover(&c.integrations.ai_factory, &mut files)?;
+        exec::discover(&p.exec_logs, &mut files)?;
+    }
+    Ok(files)
+}
 fn status(db: &rusqlite::Connection, c: &Config, sync_only: bool) -> Result<V> {
     let mut v = report::status(db)?;
     v["sync_enabled"] = json!(c.sync.enabled);
@@ -145,7 +173,7 @@ fn status(db: &rusqlite::Connection, c: &Config, sync_only: bool) -> Result<V> {
             .unwrap()
             .extend(schedule_info()?.as_object().unwrap().clone());
         v["interval_seconds"] = json!(c.collector.interval_seconds);
-        v["sources"] = json!(1 + c.providers.codex.additional_homes.len());
+        v["sources"] = json!(source_count(c));
     }
     Ok(v)
 }
@@ -171,6 +199,11 @@ fn execute(cli: &Cli) -> Result<V> {
     )?;
     let dir = path.parent().context("missing directory")?;
     let db_path = dir.join("collector.sqlite");
+    if let Apps { command } = &cli.command
+        && command.read_only()
+    {
+        return command.inspect(&path, &db_path);
+    }
     if matches!(cli.command, Status | Sync { status: true, .. })
         && db_path.is_file()
         && path.is_file()
@@ -217,6 +250,9 @@ fn execute(cli: &Cli) -> Result<V> {
         return Ok(json!({"uninstalled":true,"purged":purge}));
     }
     let c = init(&path)?;
+    if let Apps { command } = &cli.command {
+        return command.modify(&path, &db_path, &c);
+    }
     if !cli.quiet {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
@@ -231,11 +267,11 @@ fn execute(cli: &Cli) -> Result<V> {
             })
             .init()
     }
-    let mut db = open(dir, &c.device)?;
+    let mut db = open(dir, &c)?;
     tracing::debug!("opened local storage");
     let mut p = c.providers.codex.clone();
     match &cli.command {
-        Uninstall { .. } | Start | Stop | Restart { .. } => unreachable!(),
+        Apps { .. } | Uninstall { .. } | Start | Stop | Restart { .. } => unreachable!(),
         Install { interval } => {
             let seconds = interval.unwrap_or(c.collector.interval_seconds);
             ensure!(seconds > 0, "invalid interval");
@@ -250,23 +286,26 @@ fn execute(cli: &Cli) -> Result<V> {
             Ok(info)
         }
         Init | Sources | Doctor => {
-            let files = p.discover()?;
-            let sources = std::iter::once(&p.home)
-                .chain(&p.additional_homes)
+            let files = discover(&p, &c, false)?;
+            let sources = p.homes()
                 .enumerate()
                 .map(|(index, home)| {
                     let base = expand(home);
                     json!({
                         "index": index,
                         "available": base.join("sessions").is_dir() || base.join("archived_sessions").is_dir(),
-                        "files": files.iter().filter(|s| s.path.starts_with(&base)).count()
+                        "files": files.iter().filter(|s| s.exec.is_none() && s.path.starts_with(&base)).count()
                     })
                 }).collect::<Vec<_>>();
             let mut info = json!({
                 "homes":sources,
                 "files":files.len(),
                 "archived":files.iter().filter(|x|x.archived).count(),
-                "sources":1+p.additional_homes.len(),
+                "sources":source_count(&c),
+                "exec_logs":files.iter().filter(|s|s.exec.is_some()).count(),
+                "ai_factory_logs":files.iter().filter(|s|s.exec.as_ref().is_some_and(|x|x.run_id.is_some())).count(),
+                "ai_factory_available":expand(&c.integrations.ai_factory.data_dir).join("sessions").is_dir(),
+                "ai_factory_enabled":c.integrations.ai_factory.enabled && p.enabled,
                 "attribution_available":expand(&p.attribution_file).is_file(),
                 "kraiven_available":expand(&c.integrations.kraiven.data_dir).join("workspace.json").is_file()
             });
@@ -329,6 +368,7 @@ fn execute(cli: &Cli) -> Result<V> {
                 if let Some((home, rest)) = source.split_first() {
                     p.home = home.clone();
                     p.additional_homes = rest.to_vec();
+                    p.app_homes.clear();
                     ensure!(expand(home).is_dir(), "missing backfill home")
                 }
             }
@@ -338,7 +378,11 @@ fn execute(cli: &Cli) -> Result<V> {
             let mut result = Report::default();
             let mut tx = db.transaction()?;
             if !derived {
-                let sources = p.discover()?;
+                let sources = discover(
+                    &p,
+                    &c,
+                    matches!(&cli.command,Backfill{source,..} if !source.is_empty()),
+                )?;
                 let mut seen = std::collections::HashSet::new();
                 for chunk in sources.chunks(64) {
                     let before = result.processed;
@@ -362,13 +406,13 @@ fn execute(cli: &Cli) -> Result<V> {
                 tx.query_row("SELECT EXISTS(SELECT 1 FROM dirty)", [], |r| r.get(0))?;
             let mut v = json!(result);
             if dirty || derived || rebuild || result.processed > 0 {
-                tx.execute("DELETE FROM dirty", [])?;
                 v["attributions"] = json!(attribution::derive(
                     &tx,
                     &c,
                     &parse(&dir.join("pricing.toml"))?,
                     derived || rebuild
                 )?);
+                tx.execute("DELETE FROM dirty", [])?;
             }
             if matches!(cli.command, Collect { dry_run: true, .. }) {
                 tx.rollback()?;
@@ -402,6 +446,8 @@ fn main() {
             if !v.is_null() && !cli.quiet {
                 if cli.json {
                     println!("{v}")
+                } else if let Cmd::Apps { command } = &cli.command {
+                    command.print(&v);
                 } else if let Some(map) = v.as_object() {
                     if let Some(state) = v["status"].as_str() {
                         let name = match state {

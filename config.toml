@@ -17,6 +17,10 @@ attribution_file = "~/.codex/usage-attribution.jsonl"
 enabled = true
 data_dir = "~/Library/Application Support/dev.kraiven.desktop"
 
+[integrations.ai_factory]
+enabled = true
+data_dir = "~/Library/Application Support/dev.aifactory.desktop"
+
 [attribution.plan_aliases]
 [attribution.account_aliases]
 [attribution.projects]

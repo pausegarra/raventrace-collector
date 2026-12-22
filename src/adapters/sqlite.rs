@@ -1,19 +1,27 @@
-use crate::{config::Device, ports::*};
+use crate::{config::Config, ports::*};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value as V;
 use std::path::Path;
 pub struct Store<'a>(pub &'a Connection);
-pub fn open(dir: &Path, d: &Device) -> Result<Connection> {
+pub fn open(dir: &Path, config: &Config) -> Result<Connection> {
+    let d = &config.device;
     let mut db = Connection::open(dir.join("collector.sqlite"))?;
     db.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
     )?;
     let v: i64 = db.query_row("pragma user_version", [], |r| r.get(0))?;
-    ensure!(v <= 1, "newer database");
+    ensure!(v <= 3, "newer database");
     let tx = db.transaction()?;
     if v == 0 {
         tx.execute_batch(include_str!("../../migrations/001.sql"))?
+    }
+    if v < 2 {
+        tx.execute_batch(include_str!("../../migrations/002.sql"))?
+    }
+    if v < 3 {
+        tx.execute_batch(include_str!("../../migrations/003.sql"))?;
+        super::attribution::migrate_applications(&tx, &config.attribution)?;
     }
     let system = |cmd: &str, args: &[&str]| {
         std::process::Command::new(cmd)
@@ -47,7 +55,8 @@ pub fn open(dir: &Path, d: &Device) -> Result<Connection> {
 impl Repository for Store<'_> {
     fn checkpoint(&self, key: &str, path: &Path, archived: bool) -> Result<Option<Checkpoint>> {
         let p = path.to_string_lossy();
-        self.0
+        let moved = self
+            .0
             .prepare_cached(
                 "UPDATE source_files SET path=?2,canonical=?3,archived=?4
             WHERE identity=?1 AND (path!=?2 OR archived!=?4)",
@@ -58,6 +67,10 @@ impl Repository for Store<'_> {
                 path.canonicalize()?.to_string_lossy(),
                 archived
             ])?;
+        if moved > 0 {
+            self.0
+                .execute("INSERT OR IGNORE INTO dirty VALUES(1)", [])?;
+        }
         Ok(self
             .0
             .prepare_cached(
@@ -109,6 +122,10 @@ impl Repository for Store<'_> {
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET creator_account_id=coalesce(creator_account_id,
             excluded.creator_account_id),creator_user_id=coalesce(creator_user_id,excluded.creator_user_id),
+            originator=coalesce(originator,excluded.originator),
+            parent_thread_id=coalesce(parent_thread_id,excluded.parent_thread_id),
+            forked_from_id=coalesce(forked_from_id,excluded.forked_from_id),
+            cwd=coalesce(cwd,excluded.cwd),
             repository=coalesce(repository,excluded.repository)";
         self.0.prepare_cached(sql)?.execute(params![
             v["id"].as_str(),
@@ -132,8 +149,8 @@ impl Repository for Store<'_> {
         let t = e.tokens;
         let sql="INSERT INTO usage_events(event_key,thread_id,turn_id,root_turn_id,response_id,model,
             reasoning_effort,service_tier,plan_type,input_tokens,cached_input_tokens,output_tokens,
-            reasoning_output_tokens,total_tokens,occurred_at,source_format,explicit_account,explicit_app)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            reasoning_output_tokens,total_tokens,occurred_at,source_format,explicit_account,explicit_app,exec_metadata)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(event_key) DO NOTHING";
         let n = self.0.prepare_cached(sql)?.execute(params![
             e.key,
@@ -151,14 +168,30 @@ impl Repository for Store<'_> {
             t.reasoning_output_tokens,
             t.total_tokens,
             e.time,
-            if e.response.is_some() {
+            if e.exec_metadata.is_some() {
+                "exec_jsonl"
+            } else if e.response.is_some() {
                 "response"
             } else {
                 "counter"
             },
             e.account,
-            e.app
+            e.app,
+            e.exec_metadata
         ])?;
+        if n == 0
+            && let Some(meta) = &e.exec_metadata
+        {
+            // Keep the first observation of an undated event stable across file copies.
+            self.0.prepare_cached("UPDATE usage_events SET exec_metadata=?1,explicit_app=?2,model=?3,
+                reasoning_effort=?4,occurred_at=CASE WHEN json_extract(?1,'$.timestamp_source')='file_mtime'
+                THEN occurred_at ELSE ?5 END WHERE event_key=?6 AND source_format='exec_jsonl'
+                AND ((exec_metadata,explicit_app,model,reasoning_effort) IS NOT (?1,?2,?3,?4)
+                    OR (occurred_at<>?5 AND json_extract(?1,'$.timestamp_source')!='file_mtime'))
+                AND (json_extract(exec_metadata,'$.run_id') IS NULL OR json_extract(?1,'$.run_id') IS NOT NULL)
+                AND (json_extract(exec_metadata,'$.workflow_id') IS NULL OR json_extract(?1,'$.workflow_id') IS NOT NULL)")?
+                .execute(params![meta,e.app,e.model,e.effort,e.time,e.key])?;
+        }
         Ok(n == 1)
     }
 }

@@ -66,7 +66,10 @@ pub fn collect_chunk(
             .duration_since(UNIX_EPOCH)?
             .as_nanos()
             .to_string();
-        let old = db.checkpoint(&id, &s.path, s.archived)?;
+        let context_hash = s.exec.as_ref().map(|ctx| hash(json!(ctx).to_string()));
+        let old = db
+            .checkpoint(&id, &s.path, s.archived)?
+            .filter(|c| c.state["context_hash"].as_str() == context_hash.as_deref());
         if !force
             && old.as_ref().is_some_and(|c| {
                 c.size == m.len() && c.modified == modified && c.state["from"].as_str() == from
@@ -104,6 +107,13 @@ pub fn collect_chunk(
                 last_valid: 0,
             },
         };
+        if s.exec.is_some() {
+            c.state["context_hash"] = json!(context_hash);
+            c.state["mtime"] = json!(
+                chrono::DateTime::<chrono::Utc>::from(m.modified()?)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            );
+        }
         c.size = m.len();
         c.modified = modified;
         f.seek(SeekFrom::Start(c.offset))?;
@@ -123,7 +133,7 @@ pub fn collect_chunk(
             }
             c.offset += n as u64;
             r.bytes += n as u64;
-            match p.parse(&line, &mut c.state) {
+            match p.parse(s, &line, &mut c.state) {
                 Ok(Record::Meta(v)) => db.meta(v)?,
                 Ok(Record::Usage(e)) if from.is_none_or(|date| e.time.as_str() >= date) => {
                     if db.usage(&e)? {

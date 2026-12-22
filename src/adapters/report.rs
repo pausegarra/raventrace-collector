@@ -47,6 +47,13 @@ pub fn stats(
             "project" => "project",
             "repository" => "repository",
             "model" => "model",
+            "workflow" => "workflow",
+            "node" => "node",
+            "run" => "run_id",
+            "repair" => "repair",
+            "source" => "source_format",
+            "runtime" => "runtime",
+            "provider" => "provider",
             "device" => "device",
             "day" => "date(occurred_at,'localtime')",
             "agent" => "thread_id",
@@ -83,7 +90,7 @@ pub fn stats(
             FROM effective
             WHERE (?1 is null or date(occurred_at,'localtime')>=?1)
             AND (?2 is null or account=?2 COLLATE NOCASE)
-            AND (?3 is null or application=?3 COLLATE NOCASE OR originator=?3 COLLATE NOCASE) {group}
+            AND (?3 is null or application=?3 COLLATE NOCASE OR (application_method='origin_inferred' AND originator=?3 COLLATE NOCASE)) {group}
             ORDER BY total_tokens DESC"
     );
     Ok(V::Array(
@@ -92,13 +99,14 @@ pub fn stats(
             .collect::<rusqlite::Result<_>>()?,
     ))
 }
-pub const PUBLIC: &str = "event_key event_id,provider,device_id,application,application_method,originator,account,
+pub const PUBLIC: &str = "event_key event_id,provider,device_id,application,application_method,originator,turn_originator,account,
             account_method,confidence,project,project_method,project_confidence,repository,session_id,
             thread_id,parent_thread_id,root root_thread_id,turn_id,root_turn_id,response_id,depth,
             is_subagent,agent_role,model,reasoning_effort,service_tier,plan_type,input_tokens,
             cached_input_tokens,uncached_input_tokens,output_tokens,reasoning_output_tokens,
             non_reasoning_output_tokens,total_tokens,cache_hit_ratio,cost_pico,currency,pricing_version,
-            occurred_at,source_format";
+            occurred_at,source_format,runtime,application_confidence,workflow_id,workflow,
+            run_id,node_id,node,repair,timestamp_source,model_source";
 pub fn sanitize(mut v: V) -> V {
     for (k, x) in v.as_object_mut().unwrap() {
         if let Some(s) = x.as_str()

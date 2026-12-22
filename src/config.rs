@@ -37,10 +37,42 @@ pub struct Codex {
     pub additional_homes: Vec<String>,
     pub include_archived: bool,
     pub attribution_file: String,
+    #[serde(default)]
+    pub exec_logs: Vec<AppDirectory>,
+    #[serde(default)]
+    pub app_homes: Vec<AppDirectory>,
+}
+impl Codex {
+    pub fn homes(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.home)
+            .chain(&self.additional_homes)
+            .chain(self.app_homes.iter().map(|h| &h.directory))
+    }
+}
+#[derive(Deserialize, Clone)]
+pub struct AppDirectory {
+    pub application: String,
+    pub directory: String,
 }
 #[derive(Deserialize)]
 pub struct Integrations {
     pub kraiven: Kraiven,
+    #[serde(default)]
+    pub ai_factory: AiFactory,
+}
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct AiFactory {
+    pub enabled: bool,
+    pub data_dir: String,
+}
+impl Default for AiFactory {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            data_dir: "~/Library/Application Support/dev.aifactory.desktop".into(),
+        }
+    }
 }
 #[derive(Deserialize)]
 pub struct Kraiven {
@@ -52,6 +84,7 @@ pub struct Kraiven {
 pub struct Aliases {
     pub plan_aliases: Map,
     pub account_aliases: Map,
+    pub application_aliases: Map,
     pub projects: Map,
 }
 #[derive(Deserialize)]
@@ -66,6 +99,14 @@ pub struct Sync {
     pub batch_size: usize,
     pub timeout_seconds: u64,
     pub authentication: String,
+}
+impl Aliases {
+    pub fn application<'a>(&'a self, raw: &'a str) -> &'a str {
+        self.application_aliases
+            .get(raw)
+            .map(String::as_str)
+            .unwrap_or_else(|| crate::domain::app(raw))
+    }
 }
 pub fn expand(s: &str) -> PathBuf {
     if let Some(rest) = s.strip_prefix("~/") {
@@ -107,22 +148,37 @@ pub fn init(path: &Path) -> Result<Config> {
 
 /// Replace just the interval, keeping user comments, aliases and credentials out of diagnostics.
 pub fn set_interval(path: &Path, seconds: u32) -> Result<()> {
-    use std::io::Write;
     ensure!(seconds > 0, "interval must be positive");
+    edit_config(path, |doc| {
+        let value = doc["collector"]["interval_seconds"]
+            .as_value_mut()
+            .context("missing interval")?;
+        let decor = value.decor().clone();
+        *value = toml_edit::Value::from(i64::from(seconds));
+        *value.decor_mut() = decor;
+        Ok(())
+    })
+}
+
+pub fn edit_config(
+    path: &Path,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<()> {
+    use std::io::Write;
     let path = path.canonicalize()?;
     let old = fs::read_to_string(&path)?;
     let mut doc = old
         .parse::<toml_edit::DocumentMut>()
         .map_err(|_| anyhow::anyhow!("invalid config TOML"))?;
-    let value = doc["collector"]["interval_seconds"]
-        .as_value_mut()
-        .context("missing interval")?;
-    let decor = value.decor().clone();
-    *value = toml_edit::Value::from(i64::from(seconds));
-    *value.decor_mut() = decor;
+    edit(&mut doc)?;
+    let updated = doc.to_string();
+    if updated == old {
+        return Ok(());
+    }
+    toml::from_str::<Config>(&updated).map_err(|_| anyhow::anyhow!("invalid updated config"))?;
     let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
     let mut f = fs::File::create_new(&tmp)?;
-    f.write_all(doc.to_string().as_bytes())?;
+    f.write_all(updated.as_bytes())?;
     f.sync_all()?;
     ensure!(
         fs::read_to_string(&path)? == old,

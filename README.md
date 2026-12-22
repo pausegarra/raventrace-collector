@@ -1,6 +1,6 @@
 # RavenTrace Collector
 
-A local, one-shot Rust CLI for Codex usage on macOS. It imports active and archived rollouts into SQLite and runs offline. Remote sync defaults to off. This repository contains the collector only.
+A local, one-shot Rust CLI for Codex usage on macOS. It imports active and archived rollouts and Codex Exec usage into SQLite and runs offline. Remote sync defaults to off. This repository contains the collector only.
 
 ## Install on macOS
 
@@ -61,7 +61,7 @@ The normal uninstall retains local history and device identity. Purge accepts on
 
 The default data directory is `~/Library/Application Support/RavenTrace`. It holds `collector.sqlite`, a lock, [config.toml](config.toml) and [pricing.toml](pricing.toml). The first invocation creates missing files. Each custom `--config /absolute/path/config.toml` uses its parent as a separate data directory. Use a dedicated directory. There is one installed launchd job per user. Set absolute or home-relative provider paths so scheduled runs see the same inputs.
 
-Start with the included config. Standard discovery uses only `~/.codex/{sessions,archived_sessions}`. Add homes to `providers.codex.additional_homes` for repeated discovery. Disable `integrations.kraiven.enabled` to skip its workspace and profile turn lists. Set `device.name` to distinguish computers. Hostname collection is opt-in. The device UUID lives in the database. Start with a new database on each computer.
+Start with the included config. Standard discovery uses `~/.codex/{sessions,archived_sessions}` and AI Factory logs when present. Add homes to `providers.codex.additional_homes` for repeated discovery. Disable `integrations.kraiven.enabled` to skip its workspace and profile turn lists. Set `device.name` to distinguish computers. Hostname collection is opt-in. The device UUID lives in the database. Start with a new database on each computer.
 
 Edit the existing tables for local mappings. For example, these plan labels only make sense if you have verified them for your own accounts.
 
@@ -83,6 +83,80 @@ prolite = "Personal"
 
 Account aliases accept account, profile or user IDs, in that order. Run `reattribute` after changing aliases or correcting external metadata. Run `recalculate-costs` after editing prices. Both refresh derived metadata and prices without opening rollouts.
 
+## Managing apps
+
+```sh
+raventrace-collector apps list
+raventrace-collector apps get "AI Factory"
+raventrace-collector apps get Kraiven --json
+raventrace-collector apps get Unknown
+raventrace-collector stats --app Unknown --group-by runtime
+raventrace-collector apps detect
+raventrace-collector apps detect --directory "$HOME/Dev/myagent/logs"
+```
+
+`list` combines user mappings, available integrations and previously observed applications. Usage totals come from effective local events. A past application can remain in the list after its directory has gone away. `get` accepts a name or raw originator and includes local directory paths, availability, enabled settings, evidence and the selected config file. Avoid posting this output publicly.
+
+`detect` checks configured, enabled Codex directories and displays evidence already in the collector. Add `--directory` to check just one candidate directory, including an unregistered one. It samples up to 64 files per directory, reading the first 64 KiB of a rollout or the first and last 64 KiB of an Exec log. It examines up to eight levels and 4,096 entries per tree without following nested symlinks. It skips unrelated filenames and never launches an agent. The inspection commands leave configuration and usage unchanged.
+
+* `codex-home` indicates a Codex home containing rollout session metadata. An app-specific originator works as an application name. Add an alias to give it a friendlier name. Use an exclusive home mapping only for storage owned by one app.
+* `codex-exec` indicates a thread start and a completed turn with usage. The signatures identify the protocol. For an unregistered directory, supply the application name yourself.
+* `rollouts` suggests checking the parent Codex home. `unknown` means that no compatible evidence was found within the sample. Incomplete files and large headers can cause missed detections.
+
+When only a generic mechanism such as Codex Exec, App Server, SDK or MCP is known, usage appears under `Unknown`. Missing application evidence goes into the same group. The raw originator and runtime remain available for diagnosis. A matched application log, a Kraiven turn, a dedicated home or an explicit alias can identify an app. Only alias a shared runtime if you know it belongs to a single application. Distinct client names such as Codex CLI remain separate.
+
+Choose the matching command for your application's storage.
+
+```sh
+# Shared Codex home with a distinct originator
+raventrace-collector apps add --type originator --originator vendor.editor --name "My Editor"
+
+# Private Codex home containing sessions or archived_sessions
+raventrace-collector apps add --type codex-home --directory "$HOME/.myagent/codex" --name MyAgent
+
+# Dedicated directory with saved Codex Exec logs
+raventrace-collector apps add --type codex-exec --directory "$HOME/Dev/runner/logs" --name Runner
+
+raventrace-collector collect
+raventrace-collector stats --app Runner --all-time
+raventrace-collector apps remove Runner
+```
+
+Registration requires an existing directory. Repeating the same registration is safe. Overlapping application directories and conflicting aliases are rejected. Changes take effect on the next collection, including reclassification of older events where applicable. `remove` clears every user mapping under that name and keeps files, usage and built-in integrations. An alias or home removal can restore the original attribution. Disable built-in integrations in the config. Run `reattribute` after editing aliases by hand.
+
+## AI Factory and other Codex Exec apps
+
+AI Factory runs ephemeral Codex jobs. Version 0.2.0 automatically reads the local application logs even with an older configuration. Update the installed binary and run the following commands while the schedule is paused or wait for the next collection.
+
+```sh
+raventrace-collector sources
+raventrace-collector collect
+raventrace-collector stats --app "AI Factory" --all-time
+raventrace-collector stats --app "AI Factory" --group-by workflow,node
+raventrace-collector stats --app "AI Factory" --group-by run,repair
+raventrace-collector stats --group-by provider,app,runtime,source
+```
+
+The optional integration reads `sessions/<run>/<node>.log`, including numbered repairs. It opens `factory.sqlite3` read-only for workflow, node, repository, configured model and profile. Logs alone can supply usage. A configured profile is medium-confidence evidence. A node start time can represent several attempts. Export includes `timestamp_source` and `model_source` for auditing. Run `collect` after AI Factory metadata changes.
+
+To disable discovery set `enabled = false` in the following table. Add the table if upgrading from an older config. Existing observations stay in the local history.
+
+```toml
+[integrations.ai_factory]
+enabled = true
+data_dir = "~/Library/Application Support/dev.aifactory.desktop"
+```
+
+For another app that records newline-delimited `codex exec --json` output, add one entry per dedicated directory. Use a trusted directory containing only logs for that application. The collector recursively searches regular `.jsonl` and `.log` files, skipping rollout names and symlinks. The configured application label identifies the owner. Files must include `thread.started` and `turn.completed` with usage. Arbitrary CLI invocations without saved events cannot be recovered.
+
+```toml
+[[providers.codex.exec_logs]]
+application = "Example Runner"
+directory = "~/Library/Logs/ExampleRunner/codex"
+```
+
+Disabling `providers.codex.enabled` also disables both Exec sources. Explicit `backfill --source` selects only the named Codex homes. Export and enabled sync include workflow and node names and IDs, run ID and repair flag. Check names before enabling sync.
+
 ## Command guide
 
 All examples below follow `raventrace-collector`. Global flags include `--config`, `--verbose`, `--quiet`, `--json`, `--help` and `--version`. Data goes to stdout and logs to stderr. Exit code 0 indicates success, 1 an operational failure and 2 invalid CLI input or a collection with rejected lines or inaccessible files.
@@ -90,6 +164,8 @@ All examples below follow `raventrace-collector`. Global flags include `--config
 | Command | Purpose |
 | --- | --- |
 | `start`, `stop`, `restart [--interval 300]` | Control the background schedule |
+| `apps list`, `apps get NAME`, `apps detect [--directory PATH]` | Inspect local applications, paths and format evidence |
+| `apps add --name NAME --type TYPE ...`, `apps remove NAME` | Manage directory and originator mappings |
 | `sources`, `doctor` | Inspect discovery and integrations. Doctor also checks launchd and SQLite |
 | `uninstall [--purge]` | Remove the user job and stable binary |
 | `collect` | Import locally, including while paused |
@@ -105,7 +181,7 @@ All examples below follow `raventrace-collector`. Global flags include `--config
 
 The installer and older scripts can still invoke `install`, `init` and `run`. These compatibility commands are hidden from the main help. Initialization is automatic and `run` is equivalent to `collect --sync`.
 
-Grouping dimensions are `app`, `account`, `project`, `repository`, `model`, `device`, `day`, `agent`, `role`, `session`, `depth` and `subagent`. For example, group by `session,subagent` for exclusive primary and child totals and by `session` for the combined total. The agent count covers threads with usage.
+Grouping dimensions are `app`, `account`, `project`, `repository`, `model`, `device`, `day`, `agent`, `role`, `session`, `depth`, `subagent`, `provider`, `runtime`, `source`, `workflow`, `node`, `run` and `repair`. For example, group by `session,subagent` for exclusive primary and child totals and by `session` for the combined total. The agent count covers threads with usage.
 
 ## Privacy and operational scope
 
