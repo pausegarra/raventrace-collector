@@ -29,3 +29,8 @@ if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then codesign "${sign[@]}" "$work/release.
 hdiutil verify "$work/release.dmg"
 mv "$work/release.dmg" "$image"
 shasum -a 256 "$image"
+# Publish the exact signed helper used by the installer for CLI upgrades.
+if [[ "$arch" == arm64 ]]; then
+    install -m 755 "$contents/Helpers/raventrace-collector" target/dist/raventrace-collector-macos-arm64
+    codesign --verify --strict target/dist/raventrace-collector-macos-arm64
+fi

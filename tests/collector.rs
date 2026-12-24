@@ -1246,3 +1246,86 @@ fn upgrade_v2_relabels_runtime_only_usage_and_queues_corrections_once() {
         .collect();
     assert_eq!(revisions, [2, 1, 2]);
 }
+
+#[test]
+fn signed_out_commands_keep_the_local_queue_and_settings() {
+    let d = Fixture::new();
+    d.append(&(meta() + &modern("login-test", "turn")));
+    d.run("collect");
+    let before = d.run("sync --status");
+    let config = fs::read(d.path("config.toml")).unwrap();
+    let identity = d.run("whoami");
+    assert_eq!(identity["authenticated"], false);
+    assert_eq!(identity["device_id"], d.run("status")["device_id"]);
+    assert_eq!(d.run("logout")["sync_enabled"], false);
+    assert_eq!(d.run("logout")["sync_enabled"], false);
+    assert!(
+        !d.go("login --endpoint http://example.invalid")
+            .status
+            .success()
+    );
+    assert_eq!(d.run("sync --status"), before);
+    assert_eq!(fs::read(d.path("config.toml")).unwrap(), config);
+}
+
+#[test]
+fn sync_paces_batches_and_retries_the_same_batch_after_a_short_429() {
+    use std::time::{Duration, Instant};
+    let d = Fixture::new();
+    d.append(&(meta() + &modern("r", "x") + &modern("s", "x") + &modern("t", "x")));
+    d.run("collect");
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    d.change("enabled = false", "enabled = true");
+    d.change("keychain", "none");
+    d.change("batch_size = 500", "batch_size = 1");
+    d.change("endpoint = \"\"", &format!("endpoint = 'http://{addr}'"));
+    let task = std::thread::spawn(move || {
+        let mut batches = Vec::new();
+        let mut times = Vec::new();
+        for n in 0..4 {
+            let (mut stream, _) = server.accept().unwrap();
+            times.push(Instant::now());
+            let mut reader = BufReader::new(&stream);
+            let mut key = String::new();
+            let mut len = 0;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(": ") {
+                    match name.to_ascii_lowercase().as_str() {
+                        "content-length" => len = value.parse().unwrap(),
+                        "idempotency-key" => key = value.to_owned(),
+                        _ => (),
+                    }
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            assert!(!key.is_empty());
+            assert_eq!(serde_json::from_slice::<V>(&body).unwrap()["batch_id"], key);
+            batches.push((key, body));
+            let (status, ack) = if n == 1 {
+                ("429 Too Many Requests\r\nRetry-After: 1", "")
+            } else {
+                ("200 OK", r#"{"accepted_all":true}"#)
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ack}",
+                ack.len()
+            )
+            .unwrap();
+        }
+        assert!(times[1] - times[0] >= Duration::from_millis(80));
+        assert!(times[2] - times[1] >= Duration::from_millis(990));
+        assert_ne!(batches[0], batches[1]);
+        assert_eq!(batches[1], batches[2]);
+        assert_ne!(batches[2], batches[3]);
+    });
+    assert_eq!(d.run("sync")["sent"], 3);
+    task.join().unwrap();
+    assert_eq!(d.run("sync --status")["pending_sync"], 0);
+}

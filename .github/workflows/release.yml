@@ -1,0 +1,104 @@
+name: Collector builds and releases
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: test "$(uname -m)" = arm64
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Build Apple Silicon installer and ad hoc signed CLI
+        if: github.ref_type != 'tag' || vars.MACOS_SIGNING_IDENTITY == ''
+        run: ./scripts/build-dmg.sh
+      - name: Sign and notarize the Apple Silicon release
+        if: github.ref_type == 'tag' && vars.MACOS_SIGNING_IDENTITY != ''
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+          MACOS_CERTIFICATE_P12_B64: ${{ secrets.MACOS_CERTIFICATE_P12_B64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: bash scripts/sign-release.sh
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        run: test "$(target/dist/raventrace-collector-macos-arm64 --version)" = "raventrace-collector $GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-arm64
+          path: target/dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --lib
+      - name: Build x64 installer and CLI
+        run: ./scripts/build-windows.ps1
+      - name: Check Windows binaries and isolated storage
+        run: |
+          $bin = 'target/dist/raventrace-collector-windows-x64.exe'
+          $version = (& $bin --version).Split(' ')[1]
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $version -ne $env:GITHUB_REF_NAME) { throw 'Tag and Cargo version must match' }
+          if (!(Test-Path "target/dist/RavenTrace-Collector-$version-Windows-x64-Setup.exe")) { throw 'Missing setup' }
+          $config = Join-Path $env:RUNNER_TEMP 'test-collector/config.toml'
+          New-Item -ItemType Directory -Path (Split-Path $config) -Force | Out-Null
+          (Get-Content config.toml -Raw).Replace('enabled = true', 'enabled = false') | Set-Content $config
+          $status = & $bin --config $config whoami --json | ConvertFrom-Json
+          if (!$status.device_id -or $status.authenticated) { throw 'Unexpected installation identity' }
+          & $bin --config $config collect
+          if ($LASTEXITCODE) { throw 'Offline collection failed' }
+      - name: Test per-user installation, paused upgrade and removal
+        timeout-minutes: 5
+        env:
+          RAVENTRACE_RUNNER: ${{ runner.environment }}
+        run: ./scripts/test-windows-installer.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-x64
+          path: target/dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish installers, update binaries and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          dmg="RavenTrace-Collector-$GITHUB_REF_NAME-macOS-arm64.dmg"
+          setup="RavenTrace-Collector-$GITHUB_REF_NAME-Windows-x64-Setup.exe"
+          files=("$dmg" "$setup" raventrace-collector-macos-arm64 raventrace-collector-windows-x64.exe)
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "RavenTrace Collector $GITHUB_REF_NAME" \
+            --notes "For a first install, open the Apple Silicon DMG or Windows x64 Setup.exe. For later versions, run \`raventrace-collector update\`."

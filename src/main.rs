@@ -3,7 +3,9 @@ use anyhow::{Context, Result, ensure};
 use chrono::{Days, Local, NaiveDate};
 use clap::{Parser, Subcommand};
 use raventrace_collector::{
-    adapters::{ai_factory, attribution, exec, http, report, scheduler::Launch, sqlite::*},
+    adapters::{
+        ai_factory, attribution, credentials, exec, http, report, scheduler::Launch, sqlite::*,
+    },
     application::{Report, collect_chunk},
     config::*,
     ports::{Provider, ScheduleState, Scheduler},
@@ -91,6 +93,22 @@ enum Cmd {
         #[arg(long)]
         source: Vec<String>,
     },
+    /// Update this executable from the latest stable GitHub Release
+    Update {
+        /// Check for a newer version without downloading or installing it
+        #[arg(long)]
+        check: bool,
+    },
+    /// Verify a device token, store it in the OS credential store and enable sync
+    Login {
+        /// API origin (prompt when omitted). The token is always entered privately
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+    /// Verify this installation's device token without sending usage
+    Whoami,
+    /// Disable sync and remove the locally managed token without revoking it remotely
+    Logout,
     /// Send queued events to the configured endpoint
     Sync {
         /// Inspect the queue without contacting the server
@@ -115,7 +133,7 @@ enum Cmd {
     RecalculateCosts,
     /// Rescan all configured history, preserving device identity
     Rebuild,
-    /// Remove the command and LaunchAgent, preserving history by default
+    /// Remove the background job and macOS command, preserving history by default
     Uninstall {
         /// Also delete the default local database, settings, catalog and log
         #[arg(long)]
@@ -135,7 +153,7 @@ enum Cmd {
 fn schedule_info() -> Result<V> {
     let state = Launch.state()?;
     Ok(
-        json!({"status":state,"installed":state!=ScheduleState::NotInstalled,"scheduler":if cfg!(target_os="macos"){"launchd"}else{"manual"}}),
+        json!({"status":state,"installed":state!=ScheduleState::NotInstalled,"scheduler":if cfg!(target_os="macos"){"launchd"}else if cfg!(windows){"task_scheduler"}else{"manual"}}),
     )
 }
 
@@ -177,8 +195,42 @@ fn status(db: &rusqlite::Connection, c: &Config, sync_only: bool) -> Result<V> {
     }
     Ok(v)
 }
+fn prompt_login(endpoint: Option<&str>) -> Result<(reqwest::Url, String)> {
+    use std::io::{self, IsTerminal, Write};
+    ensure!(
+        cfg!(any(target_os = "macos", windows)),
+        "device login requires macOS or Windows"
+    );
+    ensure!(
+        io::stdin().is_terminal(),
+        "login requires an interactive terminal"
+    );
+    let mut input = String::new();
+    let raw = if let Some(value) = endpoint {
+        value
+    } else {
+        eprint!("API endpoint [http://localhost:8081]: ");
+        io::stderr().flush()?;
+        ensure!(io::stdin().read_line(&mut input)? > 0, "login cancelled");
+        if input.trim().is_empty() {
+            "http://localhost:8081"
+        } else {
+            input.trim()
+        }
+    };
+    let url = credentials::endpoint(raw)?;
+    let token = rpassword::prompt_password(format!(
+        "Device token for {} (hidden): ",
+        url.origin().ascii_serialization()
+    ))?;
+    Ok((url, token))
+}
+
 fn execute(cli: &Cli) -> Result<V> {
     use Cmd::*;
+    if let Update { check } = cli.command {
+        return raventrace_collector::adapters::update::run(check);
+    }
     // Control the installed job independently of the lock held by a running collection.
     if matches!(cli.command, Start | Stop | Restart { .. }) {
         if let Some(path) = &cli.config {
@@ -214,6 +266,12 @@ fn execute(cli: &Cli) -> Result<V> {
         )?;
         return status(&db, &parse(&path)?, matches!(cli.command, Sync { .. }));
     }
+    // A user may leave the prompt open while the background collector runs.
+    let login = if let Login { endpoint } = &cli.command {
+        Some(prompt_login(endpoint.as_deref())?)
+    } else {
+        None
+    };
     fs::create_dir_all(dir)?;
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -253,6 +311,28 @@ fn execute(cli: &Cli) -> Result<V> {
     if let Apps { command } = &cli.command {
         return command.modify(&path, &db_path, &c);
     }
+    if matches!(cli.command, Login { .. } | Whoami | Logout) {
+        let db = if db_path.is_file() {
+            rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?
+        } else {
+            open(dir, &c)?
+        };
+        let device: String = db.query_row("SELECT id FROM devices", [], |row| row.get(0))?;
+        drop(db);
+        let store = credentials::Keychain;
+        return match login {
+            Some((url, token)) => {
+                credentials::login(&store, &path, &c.sync, &device, &url, token.trim())
+            }
+            None if matches!(cli.command, Logout) => {
+                credentials::logout(&store, &path, &c.sync, &device)
+            }
+            None => credentials::whoami(&store, &c.sync, &device),
+        };
+    }
     if !cli.quiet {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
@@ -271,7 +351,15 @@ fn execute(cli: &Cli) -> Result<V> {
     tracing::debug!("opened local storage");
     let mut p = c.providers.codex.clone();
     match &cli.command {
-        Apps { .. } | Uninstall { .. } | Start | Stop | Restart { .. } => unreachable!(),
+        Update { .. }
+        | Login { .. }
+        | Whoami
+        | Logout
+        | Apps { .. }
+        | Uninstall { .. }
+        | Start
+        | Stop
+        | Restart { .. } => unreachable!(),
         Install { interval } => {
             let seconds = interval.unwrap_or(c.collector.interval_seconds);
             ensure!(seconds > 0, "invalid interval");

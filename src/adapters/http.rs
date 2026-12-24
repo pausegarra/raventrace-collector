@@ -1,58 +1,69 @@
+use super::credentials;
 use crate::{
     adapters::report::{PUBLIC, row, sanitize},
     config::Sync,
     ports::Client,
 };
-use anyhow::{Context, Result, ensure};
-use reqwest::blocking;
+use anyhow::{Result, ensure};
+use reqwest::{StatusCode, blocking};
 use rusqlite::{Connection, params};
 use serde_json::{Value as V, json};
-use std::{cell::Cell, io::Write, time::Duration};
+use std::{
+    cell::Cell,
+    io::Write,
+    thread,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
+
+// Match the API's default per-device rate without adding latency to the first batch.
+const BATCH_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_INLINE_WAIT_SECONDS: u64 = 5;
+
 pub struct Http {
     url: reqwest::Url,
     client: blocking::Client,
     auth: Option<String>,
     retry: Cell<u64>,
-}
-#[cfg(target_os = "macos")]
-fn secret(host: &str) -> Result<String> {
-    String::from_utf8(
-        security_framework::passwords::get_generic_password("dev.raventrace.collector", host)
-            .map_err(|_| anyhow::anyhow!("missing Keychain password"))?,
-    )
-    .map_err(|_| anyhow::anyhow!("invalid Keychain entry"))
-}
-#[cfg(not(target_os = "macos"))]
-fn secret(_: &str) -> Result<String> {
-    anyhow::bail!("Keychain requires macOS")
+    last_request: Cell<Option<Instant>>,
 }
 impl Http {
-    pub fn new(c: &Sync) -> Result<Self> {
-        let url = reqwest::Url::parse(&c.endpoint)?.join("/api/v1/collector/events/batch")?;
-        ensure!(
-            (url.scheme() == "https"
-                || url.scheme() == "http"
-                    && url.host_str() == Some("127.0.0.1")
-                    && c.authentication == "none")
-                && url.username().is_empty()
-                && url.password().is_none(),
-            "require HTTPS without credentials"
-        );
-        let auth = match c.authentication.as_str() {
-            "keychain" => Some(secret(url.host_str().context("missing host")?)?),
-            "none" => None,
-            _ => anyhow::bail!("invalid authentication"),
-        };
+    fn new(c: &Sync, device: &str) -> Result<Self> {
+        let origin = credentials::configured_endpoint(c)?;
+        let auth = credentials::load(&credentials::Keychain, c, &origin, device)?;
         Ok(Self {
-            url,
-            client: blocking::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(c.timeout_seconds))
-                .build()?,
+            url: origin.join("/api/v1/collector/events/batch")?,
+            client: credentials::client(&origin, c.timeout_seconds)?,
             auth,
             retry: Cell::new(0),
+            last_request: Cell::new(None),
         })
+    }
+
+    fn request(&self, request: blocking::RequestBuilder) -> Result<blocking::Response> {
+        if let Some(last) = self.last_request.get() {
+            thread::sleep(BATCH_INTERVAL.saturating_sub(last.elapsed()));
+        }
+        self.last_request.set(Some(Instant::now()));
+        self.retry.set(0);
+        let response = request
+            .send()
+            .map_err(|_| anyhow::anyhow!("network unavailable"))?;
+        self.retry.set(
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| {
+                    let s = v.to_str().ok()?;
+                    s.parse().ok().or_else(|| {
+                        chrono::DateTime::parse_from_rfc2822(s)
+                            .ok()
+                            .map(|d| (d.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
+                    })
+                })
+                .unwrap_or(0),
+        );
+        Ok(response)
     }
 }
 impl Client for Http {
@@ -72,24 +83,24 @@ impl Client for Http {
             buf = enc.finish()?;
             req = req.header("Content-Encoding", "gzip")
         }
-        let response = req
-            .body(buf)
-            .send()
-            .map_err(|_| anyhow::anyhow!("network unavailable"))?;
-        self.retry.set(
-            response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| {
-                    let s = v.to_str().ok()?;
-                    s.parse().ok().or_else(|| {
-                        chrono::DateTime::parse_from_rfc2822(s)
-                            .ok()
-                            .map(|d| (d.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
-                    })
-                })
-                .unwrap_or(0),
-        );
+        let request = req.body(buf);
+        // The serialized body is buffered, including for gzip. Replay exactly the same bytes and key.
+        let mut response = self.request(
+            request
+                .try_clone()
+                .ok_or_else(|| anyhow::anyhow!("cannot retry buffered batch"))?,
+        )?;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            let wait = self.retry.get().max(1);
+            if wait <= MAX_INLINE_WAIT_SECONDS {
+                drop(response);
+                thread::sleep(Duration::from_secs(wait));
+                response = self.request(request)?;
+            }
+        }
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            anyhow::bail!("HTTP 429: rate limited, unsent events remain queued for a later sync");
+        }
         ensure!(
             response.status().is_success(),
             "HTTP {}",
@@ -109,12 +120,12 @@ impl Client for Http {
 }
 pub fn send(db: &mut Connection, c: &Sync, retry: bool) -> Result<usize> {
     ensure!(c.enabled, "sync disabled");
-    let client = Http::new(c)?;
+    let device: String = db.query_row("select id from devices", [], |r| r.get(0))?;
+    let client = Http::new(c, &device)?;
     let mut total = 0;
     if retry {
         db.execute("update sync_outbox set next_attempt=0 where pending=1", [])?;
     }
-    let device: String = db.query_row("select id from devices", [], |r| r.get(0))?;
     loop {
         let pending = db
             .prepare(
@@ -149,7 +160,6 @@ pub fn send(db: &mut Connection, c: &Sync, retry: bool) -> Result<usize> {
             events.push(event)
         }
         let batch = json!({"schema_version":1,"collector_version":env!("CARGO_PKG_VERSION"),"device_id":device,"batch_id":crate::domain::hash(json!([device,events]).to_string()),"events":events});
-        client.retry.set(0);
         let result = client.post(&batch);
         let tx = db.transaction()?;
         let mut failed = false;
